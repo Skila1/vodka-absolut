@@ -20,6 +20,7 @@ function fixture() {
   const events = {}, capture = {}, checks = [], opened = [], saves = []
   class HTMLElement {
     constructor(dataset) { this.dataset = dataset }
+    hasAttribute(name) { return name === 'data-profile-select' && 'profileSelect' in this.dataset }
     closest(selector) { return selector === 'button' ? this : null }
     setAttribute(key, value) { this[key] = value }
     focus(options) { assert.equal(options.preventScroll, true); state.document.activeElement = this }
@@ -29,7 +30,7 @@ function fixture() {
   const label = {}, dot = {}
   const state = {
     pathFields, gameTabPathKeys, pathStates: { cacheDir: { state: 'missing', detail: 'Not set' } },
-    config: { paths: { cacheDir: input.value } }, ready: false, pathsReady: () => true,
+    config: { paths: { cacheDir: input.value } }, boot: { defaultLaunch: {} }, ready: false, pathsReady: () => true,
     updateInstalling: false, updateRevision: 0, cacheEdit: undefined, capturingBind: null, capturedButton: null,
     tab: 'Settings', settingsTab: 'game', HTMLElement, icons: {}, t: String, tx: String, esc: String, backendText: String,
     el: id => ({ 'path-cacheDir': input, 'open-cache': button, 'path-state-cacheDir': label, 'path-dot-cacheDir': dot })[id],
@@ -38,7 +39,7 @@ function fixture() {
     window: { addEventListener() {}, setInterval() {} },
     drawSettingsTabContent() { button.isConnected = false },
     updateChrome() {}, setNotice(message) { state.notice = message },
-    started: [], starting: false, runtimeBusy: false, modsBusy: false, telemetry: {},
+    started: [], starting: false, runtimeBusy: false, modsBusy: false, editingProfile: false, telemetry: {},
     resetLiveMetrics() {}, isBusyProcess: () => state.starting, flushPendingWrites: () => state.configQueue,
     cacheWrite: undefined, structuredClone, configQueue: Promise.resolve(), savingCount: 0,
     updateSyncPill() {}, flashSaved() {}, reportSaveFailure(error) { state.notice = error },

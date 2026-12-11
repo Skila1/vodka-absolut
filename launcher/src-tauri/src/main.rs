@@ -7,6 +7,7 @@ mod hardware;
 mod mods;
 mod pcsetup;
 mod process;
+mod profiles;
 mod runtimes;
 mod save_import;
 mod settings;
@@ -122,6 +123,25 @@ fn updater_drains_saves_rejects_late_writes_and_reopens_only_on_failure() {
 fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
     let _lock = settings_write(&state.settings_io)?;
     reply(config.save(&state.base))
+}
+
+#[tauri::command]
+fn edit_profile(
+    state: State<'_, Launcher>,
+    config: Config,
+    action: profiles::Action,
+) -> Reply<(Config, Values)> {
+    let _lock = state.settings_io.lock().unwrap();
+    if state.runner.busy() {
+        return Err("Stop the current game or shader preparation before changing profiles.".into());
+    }
+    reply(profiles::edit(&state.base, config, action))
+}
+
+#[tauri::command]
+fn export_profile(state: State<'_, Launcher>, config: Config, path: PathBuf) -> Reply<()> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(profiles::export(config, &path))
 }
 
 #[tauri::command]
@@ -536,6 +556,8 @@ fn main() {
             hardware_info,
             check_path,
             save_config,
+            edit_profile,
+            export_profile,
             load_settings,
             save_settings,
             load_bindings,

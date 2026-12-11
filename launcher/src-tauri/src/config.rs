@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
 };
@@ -200,11 +201,20 @@ pub const SUPPORTED_GAME_LANGUAGES: &[&str] = &[
     "pl-PL", "ko-KR", "zh-CN", "zh-TW",
 ];
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct SettingsProfile {
+    pub launch: LaunchOptions,
+    pub settings: settings::Values,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Config {
     pub paths: Paths,
     pub launch: LaunchOptions,
+    #[serde(default)]
+    pub active_profile: String,
+    pub profiles: BTreeMap<String, SettingsProfile>,
     pub theme: Theme,
     #[serde(default = "default_language")]
     pub language: String,
@@ -215,6 +225,8 @@ impl Default for Config {
         Self {
             paths: Paths::default(),
             launch: LaunchOptions::default(),
+            active_profile: "Default".into(),
+            profiles: BTreeMap::new(),
             theme: Theme::default(),
             language: default_language(),
         }
@@ -270,7 +282,7 @@ impl Config {
         let cache_dir = from_env("LARP_CACHE_DIR")
             .or_else(|| beside.and_then(|dir| existing_subdir(dir, "cache")))
             .unwrap_or_else(|| base.join("cache"));
-        Self {
+        let mut config = Self {
             paths: Paths {
                 game_dir,
                 larp_exe,
@@ -280,8 +292,44 @@ impl Config {
                 shader_replace: from_env("LARP_SHADER_REPLACE").unwrap_or_default(),
                 mods_dir: PathBuf::new(),
             },
+            active_profile: String::new(),
             ..Self::default()
+        };
+        config.migrate_profiles();
+        config
+    }
+
+    fn next_profile_name(&self) -> String {
+        (1..).map(|index| format!("Profile {index}"))
+            .find(|name| !std::iter::once(&self.active_profile).chain(self.profiles.keys())
+                .any(|existing| existing.eq_ignore_ascii_case(name)))
+            .expect("a free profile name")
+    }
+
+    fn migrate_profiles(&mut self) -> bool {
+        let mut removed_default = false;
+        if let Some(profile) = self.profiles.remove("Default") {
+            removed_default = true;
+            if profile != SettingsProfile::default() {
+                self.profiles.insert(self.next_profile_name(), profile);
+            }
         }
+        if !self.active_profile.is_empty() && self.active_profile != "Default" {
+            return removed_default;
+        }
+        let settings_path = settings::path(&self.paths.data_dir);
+        let existing_settings = !self.paths.data_dir.as_os_str().is_empty()
+            && settings_path.is_file()
+            && settings::load(&self.paths.data_dir).map_or(true, |values| !values.is_empty());
+        if self.launch != LaunchOptions::default() || existing_settings {
+            self.active_profile = self.next_profile_name();
+            return true;
+        }
+        if self.active_profile.is_empty() {
+            self.active_profile = "Default".into();
+            return true;
+        }
+        removed_default
     }
 
     pub fn load(base: &Path) -> Result<Self> {
@@ -313,7 +361,7 @@ impl Config {
                     config.launch.game_language = "auto".into();
                     dirty = true;
                 }
-                if dirty {
+                if config.migrate_profiles() || dirty {
                     let _ = config.save(base);
                 }
                 Ok(config)
@@ -614,6 +662,24 @@ mod tests {
     }
 
     #[test]
+    fn seeds_default_for_new_users_and_preserves_legacy_settings_in_profile_one() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(Config::load(dir.path()).unwrap().active_profile, "Default");
+        let data = dir.path().join("data");
+        let path = settings::path(&data);
+        settings::atomic_write(&path, b"[picture]\nupscaler = dlss\n").unwrap();
+        let legacy = serde_json::json!({ "paths": { "dataDir": data }, "launch": { "vsync": true } });
+        fs::write(dir.path().join("launcher-config.json"), legacy.to_string()).unwrap();
+
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded.active_profile, "Profile 1");
+        assert!(loaded.launch.vsync);
+        assert!(!loaded.profiles.contains_key("Default"));
+        assert_eq!(settings::load(&data).unwrap()["upscaler"], "dlss");
+        assert_eq!(Config::load(dir.path()).unwrap(), loaded);
+    }
+
+    #[test]
     fn dlss_int8_defaults_to_off_and_validates_modes() {
         let mut config: Config =
             serde_json::from_str(r#"{"launch": {"dlssPreset": "K"}}"#).unwrap();
@@ -700,6 +766,7 @@ mod tests {
     fn config_round_trips_paths_launch_and_palette() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::initial(dir.path());
+        config.active_profile = "Profile 1".into();
         config.launch.resolution = "2560x1440".into();
         config.launch.card_budget = Some(6144);
         config.theme.preset = "paper".into();
