@@ -23,11 +23,13 @@
 //! Gain: the title's audio settings give haptics +14 dB on PC with a PS5
 //! controller (`Haptics_PC_With_PS5_Controller_Gain`, our case: Windows
 //! audio to the controller) and +20 dB on the PS5 (`Haptics_PS5_Gain`); the
-//! Xbox build applies neither. The default is +8 dB: in play the group peaks
-//! around -5 dBFS, so +14 clips the loudest events, and +8 felt right on a
-//! wired pad. `LARP_HAPTICS_GAIN_DB` overrides it. `LARP_HAPTICS_LOG=1`
-//! logs the group's state once and the levels and frame counts every few
-//! seconds.
+//! Xbox build applies neither. The default is +20 dB, the title's PS5 value:
+//! +14 dB on the PC path was clearly weaker than the same effects on PS5, and
+//! +20 dB matched them in play. Clipping is fine here: this drives vibration,
+//! not audio, and a clipped vibration that is strong enough beats an
+//! unclipped one too weak for the player to feel. `LARP_HAPTICS_GAIN_DB`
+//! overrides it. `LARP_HAPTICS_LOG=1` logs the group's state once and the
+//! levels and frame counts every few seconds.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 #[cfg(windows)]
@@ -65,7 +67,7 @@ const RATE: u32 = 48_000;
 const RING: usize = 4096;
 /// Most frames kept waiting for the player (~43 ms).
 const BACKLOG: usize = 2048;
-const DEFAULT_GAIN_DB: f32 = 8.0;
+const DEFAULT_GAIN_DB: f32 = 20.0;
 /// Peak below this is silence for the PadHaptics group.
 const ACTIVE_PEAK: f32 = 1e-4;
 /// How long audio mode survives after the last non-silent PadHaptics frame.
@@ -230,6 +232,8 @@ fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) 
         return;
     }
     for (frame, o) in frames.iter().zip(out.chunks_exact_mut(channels)) {
+        // Haptics, not audio: clipping at full scale is preferable to a quiet
+        // signal the player cannot feel.
         o[2] = (frame[0] * gain).clamp(-1.0, 1.0);
         o[3] = (frame[1] * gain).clamp(-1.0, 1.0);
     }
