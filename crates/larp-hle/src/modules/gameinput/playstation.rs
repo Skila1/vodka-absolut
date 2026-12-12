@@ -222,8 +222,26 @@ pub(super) fn enabled() -> bool {
 #[cfg(windows)]
 fn sync_active_hooks() {
     let active = enabled();
-    larp_loader::vehicle_notch::set_active(active);
+    larp_loader::vehicle_notch::set_active(active || super::impulse::active());
     larp_loader::ps5_rumble::set_active(active);
+}
+
+/// The pads that take the title's trigger effects changed: places or lifts the
+/// hooks, and forgets the effects when none is left.
+pub(super) fn pads_changed() {
+    sync_active_hooks();
+    if !enabled() && !super::impulse::active() {
+        clear_effects();
+    }
+}
+
+/// The trigger effects the title holds, scaled by `intensity`.
+pub(super) fn title_effects(intensity: super::ps5_trigger::Intensity) -> Triggers {
+    let held = lock_triggers(&HOOKED);
+    Triggers {
+        left: super::ps5_trigger::scale_encoded(held.left, intensity),
+        right: super::ps5_trigger::scale_encoded(held.right, intensity),
+    }
 }
 
 pub(super) fn clear_triggers() {
@@ -596,7 +614,7 @@ pub(super) fn install_hook() {
         return;
     }
     CONNECTED_NOW.store(present(), Ordering::Release);
-    if !hooks_enabled() {
+    if !hooks_enabled() && !super::impulse::wanted() {
         tracing::debug!("adaptive triggers: disabled (LARP_DS_TRIGGERS=0 or LARP_DUALSENSE=0)");
         return;
     }
@@ -676,7 +694,7 @@ unsafe extern "system" fn apply_hook(
         unsafe { std::mem::transmute(original) };
     // SAFETY: forwarded from the title's call.
     let result = unsafe { original(pad, list) };
-    if enabled()
+    if (enabled() || super::impulse::active())
         && !RELEASING.load(Ordering::Acquire)
         && let Some(base) = crate::runtime::main_image()
     {
@@ -1069,7 +1087,7 @@ pub(super) fn release_report(
 }
 
 #[cfg(windows)]
-pub(super) use host::{hid_paths, pads_into, rumble, stop_rumble};
+pub(super) use host::{device_paths, hid_paths, pads_into, rumble, stop_rumble};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -1219,7 +1237,7 @@ mod host {
         CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
         clear_effects, dongle_empty, effect_off, enabled, lightbar, mac, parse, raw_clicks,
         release_report, resolve_trigger_transition, rumble_report_with_lightbar, serial_mac,
-        sync_active_hooks, triggers,
+        pads_changed, sync_active_hooks, triggers,
     };
 
     /// How often to look for newly connected pads.
@@ -1370,10 +1388,7 @@ mod host {
             any
         };
         if !any_open {
-            sync_active_hooks();
-            if !enabled() {
-                clear_effects();
-            }
+            pads_changed();
         }
     }
 
@@ -2001,14 +2016,21 @@ mod host {
     /// The device paths of the HID devices present, without terminators
     /// (also [`super::super::generic`]'s scan).
     pub(in super::super) fn hid_paths() -> Vec<Vec<u16>> {
+        // SAFETY: all zeroes is a GUID, which the call fills.
+        let mut guid = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
+        unsafe { HidD_GetHidGuid(&mut guid) };
+        device_paths(&guid)
+    }
+
+    /// The paths of the devices present with interface `guid`.
+    pub(in super::super) fn device_paths(guid: &windows_sys::core::GUID) -> Vec<Vec<u16>> {
         let mut paths = Vec::new();
         // SAFETY: plain queries into buffers we own; the list is destroyed
         // before returning.
         unsafe {
-            let mut guid = std::mem::zeroed();
-            HidD_GetHidGuid(&mut guid);
             let set = SetupDiGetClassDevsW(
-                &guid,
+                guid,
                 std::ptr::null(),
                 std::ptr::null_mut(),
                 DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
@@ -2021,7 +2043,7 @@ mod host {
                     cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
                     ..std::mem::zeroed()
                 };
-                if SetupDiEnumDeviceInterfaces(set, std::ptr::null(), &guid, index, &mut interface)
+                if SetupDiEnumDeviceInterfaces(set, std::ptr::null(), guid, index, &mut interface)
                     == 0
                 {
                     break;
