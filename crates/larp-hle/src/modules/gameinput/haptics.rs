@@ -31,7 +31,7 @@
 //! overrides it. `LARP_HAPTICS_LOG=1` logs the group's state once and the
 //! levels and frame counts every few seconds.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 #[cfg(windows)]
 use std::sync::Condvar;
 use std::sync::Mutex;
@@ -81,6 +81,9 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// The player currently has a 4-channel DualSense audio endpoint open.
 static AUDIO_READY: AtomicBool = AtomicBool::new(false);
 static LIVE_DISABLED: AtomicBool = AtomicBool::new(false);
+/// The parsed haptics setting. The environment is read once at startup and
+/// F10 changes go through [`set_live_mode`]; the report path only reads this.
+static SETTING: AtomicU8 = AtomicU8::new(HapticsSetting::Auto as u8);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static LOG: AtomicBool = AtomicBool::new(false);
 static DESCRIBED: AtomicBool = AtomicBool::new(false);
@@ -90,6 +93,7 @@ static GAIN: AtomicU32 = AtomicU32::new(0);
 static LAST_HAPTICS_MS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 enum HapticsSetting {
     Off,
     Auto,
@@ -120,16 +124,24 @@ fn parse_haptics_setting(raw: Option<&str>) -> HapticsSetting {
     HapticsSetting::Auto
 }
 
+fn setting() -> HapticsSetting {
+    match SETTING.load(Ordering::Relaxed) {
+        0 => HapticsSetting::Off,
+        2 => HapticsSetting::ForceOn,
+        _ => HapticsSetting::Auto,
+    }
+}
+
+fn store_setting(setting: HapticsSetting) {
+    SETTING.store(setting as u8, Ordering::Relaxed);
+}
+
 /// Whether the PlayStation output reports should put the pad in audio-haptics
 /// mode. `0` keeps classic rumble, `1` forces audio haptics, and `auto` (the
 /// default) uses audio haptics only while the title is actually feeding the
 /// PadHaptics group; otherwise the pad stays in classic rumble mode.
 pub(super) fn audio_mode() -> bool {
-    audio_mode_for(
-        parse_haptics_setting(std::env::var("LARP_DS_HAPTICS").ok().as_deref()),
-        active(),
-        AUDIO_READY.load(Ordering::Relaxed),
-    )
+    audio_mode_for(setting(), active(), AUDIO_READY.load(Ordering::Relaxed))
 }
 
 fn audio_mode_for(setting: HapticsSetting, haptics_active: bool, audio_ready: bool) -> bool {
@@ -144,8 +156,7 @@ fn audio_mode_for(setting: HapticsSetting, haptics_active: bool, audio_ready: bo
 /// stay in classic rumble mode in every report, not only while the motors
 /// carry data.
 pub(super) fn classic_always() -> bool {
-    parse_haptics_setting(std::env::var("LARP_DS_HAPTICS").ok().as_deref())
-        == HapticsSetting::Off
+    setting() == HapticsSetting::Off
 }
 
 /// Whether the title has fed the PadHaptics group recently enough that the
@@ -458,7 +469,9 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
     if !HOOKED.load(Ordering::Acquire) || STOPPING.load(Ordering::Acquire) {
         return false;
     }
-    match parse_haptics_setting(Some(mode)) {
+    let setting = parse_haptics_setting(Some(mode));
+    store_setting(setting);
+    match setting {
         HapticsSetting::Off => {
             LIVE_DISABLED.store(true, Ordering::Release);
             ACTIVE.store(false, Ordering::Release);
@@ -536,6 +549,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
     };
     let setting = parse_haptics_setting(std::env::var("LARP_DS_HAPTICS").ok().as_deref());
+    store_setting(setting);
     match setting {
         HapticsSetting::Off => {
             tracing::debug!("haptics: disabled by LARP_DS_HAPTICS=0");
