@@ -78,6 +78,8 @@ static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static HOOKED: AtomicBool = AtomicBool::new(false);
 static PLAYER_STARTED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The player currently has a 4-channel DualSense audio endpoint open.
+static AUDIO_READY: AtomicBool = AtomicBool::new(false);
 static LIVE_DISABLED: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static LOG: AtomicBool = AtomicBool::new(false);
@@ -126,14 +128,15 @@ pub(super) fn audio_mode() -> bool {
     audio_mode_for(
         parse_haptics_setting(std::env::var("LARP_DS_HAPTICS").ok().as_deref()),
         active(),
+        AUDIO_READY.load(Ordering::Relaxed),
     )
 }
 
-fn audio_mode_for(setting: HapticsSetting, haptics_active: bool) -> bool {
+fn audio_mode_for(setting: HapticsSetting, haptics_active: bool, audio_ready: bool) -> bool {
     match setting {
         HapticsSetting::Off => false,
-        HapticsSetting::ForceOn => true,
-        HapticsSetting::Auto => haptics_active,
+        HapticsSetting::ForceOn => audio_ready,
+        HapticsSetting::Auto => haptics_active && audio_ready,
     }
 }
 
@@ -357,6 +360,7 @@ fn start_player() {
     }
     *lock() = Some(Ring::new(RING));
     ACTIVE.store(true, Ordering::Release);
+    AUDIO_READY.store(false, Ordering::Release);
     if let Err(e) = std::thread::Builder::new()
         .name("larp-haptics".into())
         .spawn(player::run)
@@ -495,6 +499,7 @@ pub(super) fn clear_pending() {
 pub(super) fn stop() {
     STOPPING.store(true, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
+    AUDIO_READY.store(false, Ordering::Release);
     clear_pending();
     wake_player();
 }
@@ -672,6 +677,7 @@ mod player {
                 Ok(None) => {}
                 Err(e) => tracing::warn!(error = %e, "haptics: could not list audio endpoints"),
             }
+            super::AUDIO_READY.store(false, Ordering::Release);
             if let Some(ring) = lock().as_mut() {
                 ring.clear();
             }
@@ -799,6 +805,7 @@ mod player {
             let size = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
             client.Start()?;
+            super::AUDIO_READY.store(true, Ordering::Release);
             let mut applied = Feedback::default();
             tracing::info!(
                 name,
@@ -1081,10 +1088,12 @@ mod tests {
     #[test]
     fn audio_mode_follows_setting_and_activity() {
         use super::audio_mode_for;
-        assert!(!audio_mode_for(HapticsSetting::Off, true));
-        assert!(audio_mode_for(HapticsSetting::ForceOn, false));
-        assert!(audio_mode_for(HapticsSetting::Auto, true));
-        assert!(!audio_mode_for(HapticsSetting::Auto, false));
+        assert!(!audio_mode_for(HapticsSetting::Off, true, true));
+        assert!(!audio_mode_for(HapticsSetting::ForceOn, false, false));
+        assert!(audio_mode_for(HapticsSetting::ForceOn, false, true));
+        assert!(audio_mode_for(HapticsSetting::Auto, true, true));
+        assert!(!audio_mode_for(HapticsSetting::Auto, false, true));
+        assert!(!audio_mode_for(HapticsSetting::Auto, true, false));
     }
 
     #[test]
