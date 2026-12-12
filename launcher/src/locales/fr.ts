@@ -1177,7 +1177,7 @@ export default {
   "Use the game’s keyboard controls for driving and other actions.": "Utilisez les commandes clavier du jeu pour conduire et effectuer d’autres actions.",
   "Uses DLSS to reduce noise in reflections and lighting.": "Utilise le DLSS pour réduire le bruit dans les reflets et l’éclairage.",
   "Uses DXGI tearing presents for lowest latency and G-SYNC/FreeSync. Turn Off if you see a horizontal tear line on non-VRR or hybrid laptop displays.": "Utilise la présentation DXGI avec tearing pour réduire au minimum la latence et prendre en charge G-SYNC/FreeSync. Désactivez cette option si une ligne de déchirement apparaît sur un écran sans VRR ou sur un écran d’ordinateur portable hybride.",
-  "Vibrates LT and RT with guns, brakes and throttle. Needs an Xbox One or Series controller.": "Fait vibrer LT et RT avec les armes, le frein et l’accélérateur. Nécessite une manette Xbox One ou Series.",
+  "Vibrates LT and RT with the game’s trigger effects. Needs an Xbox One or Series controller.": "Fait vibrer LT et RT avec les effets de gâchette du jeu. Nécessite une manette Xbox One ou Series.",
   "VODKA Core (vodka.exe)": "Cœur VODKA (vodka.exe)",
   "VODKA by skuza": "VODKA par skuza",
   "VODKA community": "Communauté VODKA",

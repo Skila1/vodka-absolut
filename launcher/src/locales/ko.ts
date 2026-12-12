@@ -1154,7 +1154,7 @@ export default {
   "Use the game’s keyboard controls for driving and other actions.": "운전 등 각종 동작에 게임에서 지정한 키를 사용하세요.",
   "Uses DLSS to reduce noise in reflections and lighting.": "DLSS로 반사와 조명의 노이즈를 줄입니다.",
   "Uses DXGI tearing presents for lowest latency and G-SYNC/FreeSync. Turn Off if you see a horizontal tear line on non-VRR or hybrid laptop displays.": "최저 입력 지연과 G-SYNC/FreeSync를 위해 DXGI 티어링 출력을 사용합니다. 비-VRR 모니터나 하이브리드 노트북 화면에서 가로 화면 찢어짐이 보이면 끄세요.",
-  "Vibrates LT and RT with guns, brakes and throttle. Needs an Xbox One or Series controller.": "총, 브레이크, 가속 페달에 맞춰 LT와 RT가 진동합니다. Xbox One 또는 Series 컨트롤러가 필요합니다.",
+  "Vibrates LT and RT with the game’s trigger effects. Needs an Xbox One or Series controller.": "게임의 트리거 효과에 맞춰 LT와 RT가 진동합니다. Xbox One 또는 Series 컨트롤러가 필요합니다.",
   "VODKA Core (vodka.exe)": "VODKA 코어 (vodka.exe)",
   "VODKA community": "VODKA 커뮤니티",
   "VODKA update": "VODKA 업데이트",

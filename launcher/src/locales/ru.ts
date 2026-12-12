@@ -1195,7 +1195,7 @@ export default {
   "Use the game’s keyboard controls for driving and other actions.": "Для вождения и других действий используйте клавиши, назначенные в игре.",
   "Uses DLSS to reduce noise in reflections and lighting.": "Уменьшает шум в отражениях и освещении с помощью DLSS.",
   "Uses DXGI tearing presents for lowest latency and G-SYNC/FreeSync. Turn Off if you see a horizontal tear line on non-VRR or hybrid laptop displays.": "Разрешает вывод DXGI с разрывами для минимальной задержки и работы G-SYNC/FreeSync. Выключите при заметных горизонтальных разрывах на дисплее без VRR или на ноутбуке с гибридной графикой.",
-  "Vibrates LT and RT with guns, brakes and throttle. Needs an Xbox One or Series controller.": "LT и RT вибрируют при стрельбе, торможении и газе. Нужен геймпад Xbox One или Series.",
+  "Vibrates LT and RT with the game’s trigger effects. Needs an Xbox One or Series controller.": "LT и RT вибрируют вместе с эффектами курков в игре. Нужен геймпад Xbox One или Series.",
   "VODKA Core (vodka.exe)": "Ядро VODKA (vodka.exe)",
   "VODKA Executable is set to vodka-launcher.exe (the launcher itself). Select vodka.exe in Settings -> Game & Paths.": "Выбран vodka-launcher.exe. В разделе «Настройки → Игра и пути» укажите vodka.exe.",
   "VODKA community": "Сообщество VODKA",

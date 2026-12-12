@@ -951,7 +951,7 @@ export default {
   "Unsupported game build. Choose a folder with an unmodified game_scarlett_master.exe from a supported build.": "Nicht unterstützte Spielversion. Wähle einen Ordner mit der unveränderten game_scarlett_master.exe einer unterstützten Version.",
   "Use the game’s keyboard controls for driving and other actions.": "Nutze zum Fahren und für andere Aktionen die Tastatursteuerung des Spiels.",
   "Uses DLSS to reduce noise in reflections and lighting.": "Reduziert mit DLSS das Bildrauschen bei Reflexionen und Beleuchtung.",
-  "Vibrates LT and RT with guns, brakes and throttle. Needs an Xbox One or Series controller.": "Lässt LT und RT bei Waffen, Bremse und Gas vibrieren. Benötigt einen Xbox One- oder Series-Controller.",
+  "Vibrates LT and RT with the game’s trigger effects. Needs an Xbox One or Series controller.": "Lässt LT und RT mit den Trigger-Effekten des Spiels vibrieren. Benötigt einen Xbox One- oder Series-Controller.",
   "VODKA Core (vodka.exe)": "VODKA Core (vodka.exe)",
   "VODKA community": "VODKA-Community",
   "VODKA update": "VODKA-Update",

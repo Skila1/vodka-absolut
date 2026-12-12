@@ -1170,7 +1170,7 @@ export default {
   "Use the game’s keyboard controls for driving and other actions.": "使用遊戲中的鍵盤控制來駕駛及執行其他操作。",
   "Uses DLSS to reduce noise in reflections and lighting.": "使用 DLSS 減少反射和光照中的雜訊。",
   "Uses DXGI tearing presents for lowest latency and G-SYNC/FreeSync. Turn Off if you see a horizontal tear line on non-VRR or hybrid laptop displays.": "使用 DXGI 撕裂呈現以獲得最低延遲，並支援 G-SYNC/FreeSync。若在非 VRR 顯示器或混合顯示卡筆記本上看到橫向撕裂線，請關閉此項。",
-  "Vibrates LT and RT with guns, brakes and throttle. Needs an Xbox One or Series controller.": "開槍、煞車和踩油門時 LT 和 RT 會震動。需要 Xbox One 或 Series 手把。",
+  "Vibrates LT and RT with the game’s trigger effects. Needs an Xbox One or Series controller.": "LT 和 RT 會隨遊戲的扳機效果震動。需要 Xbox One 或 Series 手把。",
   "VODKA Core (vodka.exe)": "VODKA 核心（vodka.exe）",
   "VODKA community": "VODKA 社群",
   "VODKA update": "VODKA 更新",

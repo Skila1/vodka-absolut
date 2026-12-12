@@ -1139,7 +1139,7 @@ export default {
   "Unsupported game build. Choose a folder with an unmodified game_scarlett_master.exe from a supported build.": "不支持此游戏版本。请选择包含受支持版本原始 game_scarlett_master.exe 的文件夹。",
   "Use the game’s keyboard controls for driving and other actions.": "使用游戏中的键盘控制来驾驶和执行其他操作。",
   "Uses DLSS to reduce noise in reflections and lighting.": "使用 DLSS 减少反射和光照中的噪点。",
-  "Vibrates LT and RT with guns, brakes and throttle. Needs an Xbox One or Series controller.": "开枪、刹车和踩油门时 LT 和 RT 会振动。需要 Xbox One 或 Series 手柄。",
+  "Vibrates LT and RT with the game’s trigger effects. Needs an Xbox One or Series controller.": "LT 和 RT 会随游戏的扳机效果振动。需要 Xbox One 或 Series 手柄。",
   "VODKA Core (vodka.exe)": "VODKA 核心（vodka.exe）",
   "VODKA community": "VODKA 社区",
   "VODKA update": "VODKA 更新",

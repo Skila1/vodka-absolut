@@ -162,7 +162,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'xboxTriggers',
     label: 'Impulse Triggers',
-    description: 'Vibrates LT and RT with guns, brakes and throttle. Needs an Xbox One or Series controller.',
+    description: 'Vibrates LT and RT with the game’s trigger effects. Needs an Xbox One or Series controller.',
     control: 'select',
     choices: [
       ['off', 'Off'],
