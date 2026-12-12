@@ -140,6 +140,14 @@ fn audio_mode_for(setting: HapticsSetting, haptics_active: bool, audio_ready: bo
     }
 }
 
+/// Whether the haptics are disabled with `LARP_DS_HAPTICS=0`. The pad must
+/// stay in classic rumble mode in every report, not only while the motors
+/// carry data.
+pub(super) fn classic_always() -> bool {
+    parse_haptics_setting(std::env::var("LARP_DS_HAPTICS").ok().as_deref())
+        == HapticsSetting::Off
+}
+
 /// Whether the title has fed the PadHaptics group recently enough that the
 /// output should stay in audio mode. A short hold keeps the mode steady
 /// between effects.

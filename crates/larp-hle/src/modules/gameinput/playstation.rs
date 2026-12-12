@@ -949,14 +949,16 @@ pub(super) fn rumble_report(
     high: u16,
     triggers: Triggers,
 ) -> Vec<u8> {
-    rumble_report_with_lightbar(pad, bluetooth, length, low, high, triggers, None, false)
+    rumble_report_with_lightbar(pad, bluetooth, length, low, high, triggers, None, false, crate::modules::gameinput::haptics::classic_always())
 }
 
 /// `audio_haptics` puts the DualSense in audio mode: bit 0 (compatible
 /// vibration) and bit 1 (disable audio haptics) stay clear. The motor bytes
 /// may stay in the report because the pad ignores them unless bit 0 selects
 /// the compatible-vibration path; that is what the title this was tested with
-/// does too. Classic rumble keeps the original 0x03 pair.
+/// does too. Classic rumble keeps the original 0x03 pair. `classic_always`
+/// keeps that pair in every report when `LARP_DS_HAPTICS=0`, even with the
+/// motors at rest, so the pad never falls back to audio mode between rumbles.
 pub(super) fn rumble_report_with_lightbar(
     pad: Sony,
     bluetooth: bool,
@@ -966,6 +968,7 @@ pub(super) fn rumble_report_with_lightbar(
     triggers: Triggers,
     lightbar: Option<[u8; 3]>,
     audio_haptics: bool,
+    classic_always: bool,
 ) -> Vec<u8> {
     let (low, high) = ((low >> 8) as u8, (high >> 8) as u8);
     let min_usb = if pad == Sony::DualSense && lightbar.is_some() {
@@ -1003,6 +1006,7 @@ pub(super) fn rumble_report_with_lightbar(
     // stay because the pad ignores them unless bit 0 selects rumble. The
     // DualShock 4 has no audio haptics: its motors bit stays set.
     r[common] = match pad {
+        Sony::DualSense if classic_always => 0x03,
         Sony::DualSense if audio_haptics => 0x00,
         Sony::DualSense if low != 0 || high != 0 => 0x03,
         Sony::DualSense => 0x00,
@@ -1078,6 +1082,7 @@ pub(super) fn release_report(
         },
         reset_lightbar.then_some(LIGHTBAR_DEFAULT),
         false,
+        crate::modules::gameinput::haptics::classic_always(),
     )
 }
 
@@ -1776,6 +1781,8 @@ mod host {
             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
             let audio = kind == Sony::DualSense
                 && crate::modules::gameinput::haptics::audio_mode();
+            let classic = kind == Sony::DualSense
+                && crate::modules::gameinput::haptics::classic_always();
             if (wanted != sent
                 || wanted_triggers != sent_triggers
                 || need_lightbar
@@ -1797,6 +1804,7 @@ mod host {
                     outgoing_triggers,
                     lightbar,
                     audio,
+                    classic,
                 );
                 if !write(handle, wrote, &report) && !write_failed && !RELEASING.load(Ordering::Acquire)
                 {
@@ -1969,7 +1977,7 @@ mod host {
             left: effect_off(),
             right: effect_off(),
         };
-        let report = rumble_report_with_lightbar(kind, bluetooth, output_len, 0, 0, off, None, false);
+        let report = rumble_report_with_lightbar(kind, bluetooth, output_len, 0, 0, off, None, false, crate::modules::gameinput::haptics::classic_always());
         if !write(handle, wrote, &report) {
             tracing::debug!(
                 pad = kind.name(),
@@ -2401,6 +2409,7 @@ mod tests {
             triggers,
             Some(title_presets::LIGHTBAR_MAGENTA),
             true,
+            false,
         );
         // Triggers only: both flag bits stay clear. The motor bytes stay in
         // the report, but the pad ignores them while bit 0 is clear.
@@ -2409,6 +2418,34 @@ mod tests {
         assert_eq!(&r[11..22], &triggers.right);
         assert_eq!(&r[22..33], &triggers.left);
         assert_eq!(&r[45..48], &title_presets::LIGHTBAR_MAGENTA);
+    }
+
+    #[test]
+    fn haptics_off_keeps_classic_mode_at_rest() {
+        let r = rumble_report_with_lightbar(
+            Sony::DualSense,
+            false,
+            48,
+            0,
+            0,
+            Triggers::default(),
+            None,
+            false,
+            true,
+        );
+        assert_eq!(r[1], 0x03);
+        let r = rumble_report_with_lightbar(
+            Sony::DualSense,
+            true,
+            547,
+            0,
+            0,
+            Triggers::default(),
+            None,
+            false,
+            true,
+        );
+        assert_eq!(r[3], 0x03);
     }
 
     #[test]
@@ -2478,6 +2515,7 @@ mod tests {
             Triggers::default(),
             Some(title_presets::LIGHTBAR_MAGENTA),
             false,
+            false,
         );
         assert_eq!(usb[2] & 0x04, 0x04);
         assert_eq!(&usb[45..48], &[0xF3, 0x30, 0xD9]);
@@ -2490,6 +2528,7 @@ mod tests {
             0,
             Triggers::default(),
             Some(title_presets::LIGHTBAR_RED),
+            false,
             false,
         );
         assert_eq!(bt[4] & 0x04, 0x04);
@@ -2508,6 +2547,7 @@ mod tests {
             Triggers::default(),
             Some(title_presets::LIGHTBAR_MAGENTA),
             false,
+            false,
         );
         assert_eq!(usb[0], 0x05);
         assert_eq!(usb[1], 0x03);
@@ -2523,6 +2563,7 @@ mod tests {
             0x1000,
             Triggers::default(),
             Some(title_presets::LIGHTBAR_RED),
+            false,
             false,
         );
         assert_eq!(bt[0], 0x11);
