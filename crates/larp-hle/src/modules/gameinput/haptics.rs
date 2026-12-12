@@ -29,7 +29,7 @@
 //! logs the group's state once and the levels and frame counts every few
 //! seconds.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 #[cfg(windows)]
 use std::sync::Condvar;
 use std::sync::Mutex;
@@ -66,6 +66,10 @@ const RING: usize = 4096;
 /// Most frames kept waiting for the player (~43 ms).
 const BACKLOG: usize = 2048;
 const DEFAULT_GAIN_DB: f32 = 8.0;
+/// Peak below this is silence for the PadHaptics group.
+const ACTIVE_PEAK: f32 = 1e-4;
+/// How long audio mode survives after the last non-silent PadHaptics frame.
+const ACTIVE_HOLD_MS: u64 = 250;
 
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
@@ -78,6 +82,8 @@ static LOG: AtomicBool = AtomicBool::new(false);
 static DESCRIBED: AtomicBool = AtomicBool::new(false);
 /// Linear gain, as f32 bits.
 static GAIN: AtomicU32 = AtomicU32::new(0);
+/// Last time the title fed a non-silent PadHaptics frame, in ms since start.
+static LAST_HAPTICS_MS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HapticsSetting {
@@ -108,6 +114,39 @@ fn parse_haptics_setting(raw: Option<&str>) -> HapticsSetting {
         return HapticsSetting::ForceOn;
     }
     HapticsSetting::Auto
+}
+
+/// Whether the PlayStation output reports should put the pad in audio-haptics
+/// mode. `0` keeps classic rumble, `1` forces audio haptics, and `auto` (the
+/// default) uses audio haptics only while the title is actually feeding the
+/// PadHaptics group; otherwise the pad stays in classic rumble mode.
+pub(super) fn audio_mode() -> bool {
+    audio_mode_for(
+        parse_haptics_setting(std::env::var("LARP_DS_HAPTICS").ok().as_deref()),
+        active(),
+    )
+}
+
+fn audio_mode_for(setting: HapticsSetting, haptics_active: bool) -> bool {
+    match setting {
+        HapticsSetting::Off => false,
+        HapticsSetting::ForceOn => true,
+        HapticsSetting::Auto => haptics_active,
+    }
+}
+
+/// Whether the title has fed the PadHaptics group recently enough that the
+/// output should stay in audio mode. A short hold keeps the mode steady
+/// between effects.
+fn active() -> bool {
+    let last = LAST_HAPTICS_MS.load(Ordering::Relaxed);
+    last != 0 && now_ms().saturating_sub(last) < ACTIVE_HOLD_MS
+}
+
+fn now_ms() -> u64 {
+    static START: std::sync::LazyLock<std::time::Instant> =
+        std::sync::LazyLock::new(std::time::Instant::now);
+    START.elapsed().as_millis() as u64
 }
 
 /// Stereo frames from the mixer to the player.
@@ -289,6 +328,13 @@ unsafe fn take(group: usize, feedback: super::Feedback) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
+        let mut peak = 0.0f32;
+        for i in 0..FRAME {
+            peak = peak.max(left[i].abs()).max(right[i].abs());
+        }
+        if peak > ACTIVE_PEAK {
+            LAST_HAPTICS_MS.store(now_ms(), Ordering::Relaxed);
+        }
         if let Some(ring) = lock().as_mut()
             && feedback.allows()
         {
@@ -1026,6 +1072,15 @@ mod tests {
         assert_eq!(parse_haptics_setting(Some("1")), HapticsSetting::ForceOn);
         assert_eq!(parse_haptics_setting(Some("1 ")), HapticsSetting::ForceOn);
         assert_eq!(parse_haptics_setting(Some(" true ")), HapticsSetting::ForceOn);
+    }
+
+    #[test]
+    fn audio_mode_follows_setting_and_activity() {
+        use super::audio_mode_for;
+        assert!(!audio_mode_for(HapticsSetting::Off, true));
+        assert!(audio_mode_for(HapticsSetting::ForceOn, false));
+        assert!(audio_mode_for(HapticsSetting::Auto, true));
+        assert!(!audio_mode_for(HapticsSetting::Auto, false));
     }
 
     #[test]
