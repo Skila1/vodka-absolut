@@ -2,10 +2,10 @@
 //! generators: NVIDIA's DLSS frame generation, through NVIDIA Streamline
 //! ([`crate::streamline`]), or AMD's FSR frame generation
 //! ([`crate::fsrfg`]). How many frames are generated to each of
-//! the title's (none, or one, two or three: 2x to 4x) and by which
+//! the title's (none, or one to five: 2x to 6x) and by which
 //! generator are asked for at any time ([`ask`], [`ask_generator`], from the
 //! layer's settings: at the start and from its menu), within what the
-//! generator offers ([`offered`]: DLSS up to three, FSR one); off until
+//! generator offers ([`offered`]: DLSS up to five, FSR one); off until
 //! asked. Unless one is named, DLSS generates where Streamline is loaded
 //! and offers it, else FSR where AMD's runtime does. Either generator works
 //! with either of the layer's upscalers: both answer the title's upscaler
@@ -94,8 +94,14 @@ use windows::core::Interface;
 use crate::host::{Host, HostList, transition};
 use crate::object::This;
 
-/// The most frames generated to one of the title's (a 4x rate).
-const MOST_GENERATED: u32 = 3;
+/// The most frames generated to one of the title's (a 6x rate): what DLSS
+/// multi frame generation offers on RTX 50, where Streamline reports 5.
+/// Lower cards stay at what Streamline (or the MFG Unlocker) offers.
+const MOST_GENERATED: u32 = 5;
+
+/// The most frames the MFG Unlocker generates to one of the title's (a 4x
+/// rate) whatever Streamline reports (#198).
+const MFG_UNLOCKER_MOST: u32 = 3;
 
 /// The state our input copies are in between the lists that use them.
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -234,7 +240,7 @@ fn chosen() -> Generator {
 }
 
 /// The generator that generates when frames are asked for, and the most
-/// frames it can generate to one of the title's (DLSS 1 to 3, FSR 1); or
+/// frames it can generate to one of the title's (DLSS 1 to 5, FSR 1); or
 /// why there is no frame generation in this run (no upscaler of the
 /// layer's, no camera hook, no Streamline, no AMD runtime, given up after
 /// failures, ...).
@@ -456,12 +462,22 @@ fn available_dlss() -> Result<u32, String> {
     if CAMERA_SOURCE.get().is_none() {
         return Err(NO_CAMERA_HOOK.to_owned());
     }
-    // The MFG Unlocker generates up to 4x whatever Streamline reports (#198).
+    // The MFG Unlocker generates up to 4x whatever Streamline reports (#198);
+    // a card whose own most is higher (RTX 50: 6x) keeps it.
     if crate::streamline::mfg_unlocker_loaded() {
-        return Ok(MOST_GENERATED);
+        return Ok(unlocker_most(
+            crate::streamline::dlssg_state().map_or(0, |(_, _, most)| most),
+        ));
     }
     // One until Streamline says more ([`DLSS_MOST`]).
     Ok(crate::streamline::dlssg_state().map_or(1, |(_, _, most)| most.clamp(1, MOST_GENERATED)))
+}
+
+/// With the MFG Unlocker loaded: its 4x ([`MFG_UNLOCKER_MOST`]), or
+/// `streamline_most`, the card's own most as Streamline reports it, where
+/// that is higher; held to [`MOST_GENERATED`].
+fn unlocker_most(streamline_most: u32) -> u32 {
+    streamline_most.max(MFG_UNLOCKER_MOST).min(MOST_GENERATED)
 }
 
 /// The most frames FSR generates to one of the title's, or why it is not
@@ -2171,7 +2187,10 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+    use super::{
+        Arc, AtomicBool, COPY_SLOTS, CopySlot, Generator, MOST_GENERATED, continuous_interval,
+        copy_slot, dlss_status, most_for, recent_presents, unlocker_most,
+    };
 
     #[test]
     fn dlss_status_separates_configured_and_reported_frames() {
@@ -2215,6 +2234,27 @@ mod tests {
         for invalid in [None, Some((1, 2, 1)), Some((0, 0, 1)), Some((0, u32::MAX, 1))] {
             assert_eq!(recent_presents(prior, true, invalid), 0);
         }
+    }
+
+    #[test]
+    fn dlss_offers_up_to_6x_when_streamline_reports_it() {
+        // RTX 50: Streamline reports 5 generated frames (6x).
+        assert_eq!(most_for(Generator::Dlss, 1, 5), 5);
+        assert_eq!(most_for(Generator::Dlss, 5, 0), 5);
+        // RTX 40: 2x as before; never above 6x; FSR unchanged.
+        assert_eq!(most_for(Generator::Dlss, 1, 1), 1);
+        assert_eq!(most_for(Generator::Dlss, 9, 9), MOST_GENERATED);
+        assert_eq!(most_for(Generator::Fsr, 1, 5), 1);
+    }
+
+    #[test]
+    fn mfg_unlocker_keeps_4x_and_a_cards_own_6x() {
+        // RTX 20/30/40 with the unlocker: 4x, as before (#198).
+        assert_eq!(unlocker_most(0), 3);
+        assert_eq!(unlocker_most(1), 3);
+        // RTX 50 with the unlocker installed: the card's own 6x.
+        assert_eq!(unlocker_most(5), 5);
+        assert_eq!(unlocker_most(9), MOST_GENERATED);
     }
 
     #[test]
