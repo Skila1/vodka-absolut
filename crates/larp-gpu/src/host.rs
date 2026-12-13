@@ -15765,6 +15765,10 @@ impl Host {
                     crate::xefg::before_present();
                 }
                 let (sync_interval, flags) = present_params();
+                if !xefg && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr) {
+                    crate::antilag::end_rendering(&p.swap_chain, false);
+                    crate::antilag::before_flip(false);
+                }
                 let present_t0 = std::time::Instant::now();
                 presented(p.swap_chain.Present(sync_interval, flags));
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
