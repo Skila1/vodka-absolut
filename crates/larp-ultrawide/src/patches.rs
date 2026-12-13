@@ -466,10 +466,14 @@ fn memory_only(o: &Options, hud_at: Option<usize>, pages_at: Option<usize>) -> V
             p.push((d, rel(0x75eaee0, d + 4).to_vec(), rel(at, d + 4).to_vec()));
         }
     }
-    let cave = fit_cave();
-    p.push((FIT_CAVE, vec![0; cave.len()], cave));
-    let call = |to: usize| [vec![0xe8], rel(to, FIT_HOOK + 5).to_vec()].concat();
-    p.push((FIT_HOOK, call(DESIGN_GETTER), call(FIT_CAVE)));
+    // VODKA: `fit_stretch = false` (#621) leaves these canvases to the game: in-game laptop and console screens are
+    // full-screen 3840x2160 stretch canvases too, and the widened design squeezed them to one side.
+    if !o.no_fit_stretch {
+        let cave = fit_cave();
+        p.push((FIT_CAVE, vec![0; cave.len()], cave));
+        let call = |to: usize| [vec![0xe8], rel(to, FIT_HOOK + 5).to_vec()].concat();
+        p.push((FIT_HOOK, call(DESIGN_GETTER), call(FIT_CAVE)));
+    }
     if !o.loading_fill {
         p.extend(loading_art());
     }
@@ -1308,6 +1312,22 @@ mod tests {
         let o = crate::options::Options { res: Some((3440, 1440)), ..Default::default() };
         let p = super::memory_only(&o, None, None);
         assert!(p.iter().any(|(at, old, new)| *at == super::FIT_HOOK && *old == super::hex("e8497d51ff") && new[0] == 0xe8));
+    }
+
+    #[test]
+    fn fit_stretch_false_leaves_the_design_getter_alone() {
+        let o = |off| crate::options::Options { res: Some((3440, 1440)), no_fit_stretch: off, ..Default::default() };
+        let fit = |p: &[super::Patch]| (p.iter().any(|x| x.0 == super::FIT_HOOK), p.iter().any(|x| x.0 == super::FIT_CAVE));
+        assert_eq!(fit(&super::memory_only(&o(false), None, None)), (true, true));
+        let (on, off) = (super::memory_only(&o(false), None, None), super::memory_only(&o(true), None, None));
+        assert_eq!(fit(&off), (false, false));
+        // Only those two: the loading art and menu patches are made either way.
+        let rest = |p: &[super::Patch]| p.iter().filter(|x| x.0 != super::FIT_HOOK && x.0 != super::FIT_CAVE).cloned().collect::<Vec<_>>();
+        assert_eq!(rest(&on), off);
+        assert!(off.iter().any(|x| x.0 == super::SCALE_MODE_READ) && off.iter().any(|x| x.0 == super::MENU_CAVE));
+        // A hosted run (VODKA's 16:10 Resolution) builds its Options from the default: widened as before.
+        let hosted = crate::options::Options { res: Some((2560, 1600)), hosted: true, ..Default::default() };
+        assert_eq!(fit(&super::memory_only(&hosted, None, None)), (true, true));
     }
 
     #[test]

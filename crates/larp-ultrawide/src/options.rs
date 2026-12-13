@@ -8,7 +8,7 @@ const HEADER: &str = "// GTA VI ultrawide options for VIctory. Edit, save, then 
 ";
 
 /// (first key, text): one block per option, so an older file can be topped up with the ones it lacks.
-const BLOCKS: [(&str, &str); 10] = [
+const BLOCKS: [(&str, &str); 11] = [
     ("auto_res", "
 // Automatic resolution: true = while res_x and res_y below are empty, use the monitor's own resolution (the HUD
 // and menus scale to it). false or empty = off (the game keeps its own resolution).
@@ -47,6 +47,12 @@ hud_scale =
 // Loading screen artwork on screens that are not 16:9. fit = the whole picture with black bars at the sides,
 // fill = the game's own way (zoomed to fill the screen, top and bottom cut off). Empty = fit.
 loading_art = fit
+"),
+    ("fit_stretch", "
+// Full-screen UI the game stretches to the screen (\"LOAD SAVED GAME?\" and its like) on screens wider than 16:9.
+// true = widened to the screen's shape, so the text is not stretched; false = the game's own stretch. Set false
+// if in-game laptop or console screens are squeezed to one side. Empty = true.
+fit_stretch = true
 "),
     ("disable_upscaling", "
 // Turn off upscaling so the game renders at full native resolution (sharper, heavier on the GPU):
@@ -154,6 +160,9 @@ pub struct Options {
     pub borderless: Borderless,
     /// Loading screen art zoomed to fill the screen (the game's own way) instead of fitted with bars.
     pub loading_fill: bool,
+    /// VODKA: `fit_stretch = false` (#621): full-screen stretched canvases keep the game's own stretch (no fit_cave).
+    /// Off by default, so a default `Options` (hosted runs too) widens them as before.
+    pub no_fit_stretch: bool,
     /// VODKA sizes the back-buffer block, render-target heaps and page pool at stock-byte-checked sites.
     /// Leave those sites alone for its Resolution option and for ini settings its pools cover.
     pub hosted: bool,
@@ -269,7 +278,15 @@ fn parse(text: &str) -> Options {
             false
         }
     };
-    Options { res, auto_res, fov, hud_scale, disable_upscaling, ignore_gamever, borderless, loading_fill, hosted: false }
+    let no_fit_stretch = match value(text, "fit_stretch").map(|v| v.to_ascii_lowercase()).as_deref() {
+        None | Some("true" | "1" | "yes" | "on") => false,
+        Some("false" | "0" | "no" | "off") => true,
+        Some(v) => {
+            eprintln!("uw: fit_stretch = {v} is not true or false; true used");
+            false
+        }
+    };
+    Options { res, auto_res, fov, hud_scale, disable_upscaling, ignore_gamever, borderless, loading_fill, no_fit_stretch, hosted: false }
 }
 
 #[cfg(test)]
@@ -296,6 +313,33 @@ mod tests {
         assert_eq!(parse("disable_fsr =\n").disable_upscaling, DisableUpscaling::Off);
         assert!(!parse("auto_res =\n").auto_res && !parse("auto_res = false\n").auto_res);
         assert!(!o.ignore_gamever && parse("ignore_gamever = true\n").ignore_gamever);
+        assert!(!o.no_fit_stretch, "the shipped fit_stretch = true keeps the widened design");
+    }
+
+    #[test]
+    fn fit_stretch_is_on_unless_turned_off() {
+        for text in ["", "fit_stretch =\n", "fit_stretch = true\n", "FIT_STRETCH = On // c\n", "fit_stretch = 1\n", "fit_stretch = maybe\n"] {
+            assert!(!parse(text).no_fit_stretch, "{text:?}");
+        }
+        for text in ["fit_stretch = false\n", "fit_stretch = False ; c\n", "fit_stretch = off\n", "fit_stretch = 0\n", "fit_stretch = no\n"] {
+            assert!(parse(text).no_fit_stretch, "{text:?}");
+        }
+        assert!(!Options::default().no_fit_stretch, "hosted runs (a default Options) keep it");
+    }
+
+    #[test]
+    fn a_v0_1_9_file_gets_fit_stretch_after_loading_art() {
+        // Every block but fit_stretch, with the user's values: only fit_stretch is added, between loading_art and
+        // disable_upscaling, and the values are kept.
+        let old = HEADER.to_string() + &BLOCKS.iter().filter(|b| b.0 != "fit_stretch").map(|b| b.1).collect::<String>();
+        let old = old.replace("loading_art = fit", "loading_art = fill");
+        assert_eq!(missing(Some(&old)), BLOCKS.iter().find(|b| b.0 == "fit_stretch").unwrap().1);
+        let new = top_up(&old);
+        assert!(missing(Some(&new)).is_empty());
+        let (l, f, d) = (new.find("loading_art = fill").unwrap(), new.find("fit_stretch = true").unwrap(), new.find("// Turn off upscaling").unwrap());
+        assert!(l < f && f < d, "{new}");
+        let o = parse(&new);
+        assert!(o.loading_fill && !o.no_fit_stretch);
     }
 
     #[test]

@@ -8,6 +8,10 @@
 //!
 //! [`start`] reads (or creates) `uw-options.ini` in the given folder and
 //! starts the in-memory patcher, which waits for the title image to be mapped.
+//!
+//! VODKA adds one option to the file: `fit_stretch = false` turns off the
+//! widened design of full-screen stretched canvases (`fit_cave`), which also
+//! squeezed in-game laptop and console screens to one side (#621).
 #![allow(unsafe_code, clippy::all)]
 mod options;
 mod patches;
