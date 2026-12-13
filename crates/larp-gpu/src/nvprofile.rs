@@ -3,9 +3,10 @@
 //!
 //! NVIDIA's Windows driver keeps settings per application in profiles (its
 //! driver settings database, by the program's file name) and applies a
-//! process's profile to it. Setting [`SETTING`] is not in NVAPI's header;
-//! with bit [`BIT`] the driver's heap for shaders is larger, and without it
-//! the title under the layer is reported to crash on that driver. Until now
+//! process's profile to it. Setting [`SETTING`] is not in NVAPI's header:
+//! its value is the size in bytes of the driver's heap for shaders. With the
+//! driver's default the title under the layer is reported to crash on that
+//! driver. Until now
 //! each user set it by hand with NVIDIA Profile Inspector (a profile, the
 //! setting, the program added to it). Those steps are made here through
 //! NVAPI's driver settings calls, before the host device is made:
@@ -15,9 +16,11 @@
 //!   and used. With none, the program's file name is put into a profile of
 //!   our own ([`PROFILE`]), made if it is not there, so a renamed program
 //!   gets its own entry in the same profile.
-//! - The bit is added to the value the profile has, and the database is
-//!   saved only when the profile or the value changed: every start after
-//!   the first reads and writes nothing more.
+//! - At each start the heap is made no smaller than [`NEEDED`]; a larger one
+//!   (larp's `nv-profile --mb 2048`, or an earlier `nvprofile --mb`) is kept.
+//!   `nvprofile --mb` sets the size it names. The database is saved only
+//!   when the profile or the value changed: every start after the first
+//!   reads and writes nothing more.
 //! - The change is the user's driver configuration: it stays when the
 //!   program is gone, and is undone by deleting the profile (Profile
 //!   Inspector, or the driver's own settings program).
@@ -53,9 +56,12 @@ const FIND_APPLICATION_BY_NAME: u32 = 0xEEE5_66B2;
 const SET_SETTING: u32 = 0x577D_D202;
 const GET_SETTING: u32 = 0x73BF_8338;
 
-/// The setting and the bit of its value that is set.
+/// The setting, and the size in bytes of the driver's heap for shaders that
+/// the layer needs (1024 MiB). The value is a size, not flags: 2048 MiB is
+/// `0x8000_0000` (larp's `nv-profile --mb 2048`), and setting both "bits"
+/// would ask for 3 GiB.
 const SETTING: u32 = 0x001A_BC0F;
-const BIT: u32 = 0x4000_0000;
+const NEEDED: u32 = 0x4000_0000;
 
 /// The profile a program with none is put into.
 const PROFILE: &str = "larp";
@@ -252,9 +258,9 @@ fn ok(status: i32, call: &str) -> Result<(), Refused> {
     if status == 0 { Ok(()) } else { Err(Refused { why: format!("{call}: status {status}"), status }) }
 }
 
-/// Has the bit in the setting of this program's profile (the module's
-/// comment), through `api`.
-fn write(api: &Api) -> Result<Done, Refused> {
+/// Gives the setting of this program's profile (the module's comment) the
+/// heap that `wanted` names for the value it has, through `api`.
+fn write(api: &Api, wanted: impl FnOnce(u32) -> u32) -> Result<Done, Refused> {
     let path = std::env::current_exe().map_err(|e| format!("the program's path: {e}"))?;
     let file = path.file_name().and_then(|n| n.to_str()).ok_or("the program's file name is not text")?;
     let mut full = path.to_str().and_then(text).ok_or("the program's path does not fit an NVAPI string")?;
@@ -312,7 +318,7 @@ fn write(api: &Api) -> Result<Done, Refused> {
         SETTING_NOT_FOUND => 0,
         _ => return Err(Refused { why: format!("NvAPI_DRS_GetSetting: status {status}"), status }),
     };
-    let now = before | BIT;
+    let now = wanted(before);
     if now != before {
         let mut setting = zeroed::<Setting>();
         setting.version = crate::reflex::version::<Setting>();
@@ -332,18 +338,23 @@ fn write(api: &Api) -> Result<Done, Refused> {
 pub enum Outcome {
     /// No NVAPI driver settings here (Wine, another card's driver): why.
     NotHere(String),
-    /// The bit was in the profile already: the setting's value.
+    /// The heap was as wanted in the profile already: the setting's value.
     Set(u32),
-    /// The bit was written.
+    /// The heap was written.
     Written(Done),
     /// A step failed: why, and whether it was refused for want of
     /// administrator rights.
     Refused { why: String, needs_administrator: bool },
 }
 
-/// Has the bit in this program's profile (the module's comment), saying
-/// what was found or done.
+/// Has this program's profile a heap of at least [`NEEDED`] (the module's
+/// comment), saying what was found or done.
 pub fn ensure() -> Outcome {
+    ensure_with(|before| before.max(NEEDED))
+}
+
+/// [`ensure`] with the heap `wanted` names for the value the profile has.
+fn ensure_with(wanted: impl FnOnce(u32) -> u32) -> Outcome {
     if crate::host::on_wine() {
         return Outcome::NotHere("under Wine, whose driver has no settings database".to_owned());
     }
@@ -351,7 +362,7 @@ pub fn ensure() -> Outcome {
         Ok(api) => api,
         Err(why) => return Outcome::NotHere(why),
     };
-    match write(&api) {
+    match write(&api, wanted) {
         Ok(Done { added: false, before, now }) if before == now => Outcome::Set(now),
         Ok(done) => Outcome::Written(done),
         Err(Refused { why, status }) => Outcome::Refused { why, needs_administrator: status == INVALID_USER_PRIVILEGE },
@@ -378,7 +389,7 @@ pub(crate) fn apply() {
         ),
         Outcome::Refused { why, needs_administrator: true } => tracing::warn!(
             %setting,
-            bit = format_args!("{BIT:#010x}"),
+            needed_mb = NEEDED >> 20,
             why,
             "NVIDIA driver profile: the shader heap setting is not set, and writing it needs administrator rights: \
              run `larp nvprofile` as administrator once (the package's configure.cmd does, with one prompt), or set \
@@ -386,7 +397,7 @@ pub(crate) fn apply() {
         ),
         Outcome::Refused { why, needs_administrator: false } => tracing::warn!(
             %setting,
-            bit = format_args!("{BIT:#010x}"),
+            needed_mb = NEEDED >> 20,
             why,
             "NVIDIA driver profile: the shader heap setting could not be written; set it by hand in this program's \
              profile (NVIDIA Profile Inspector)"
@@ -394,13 +405,15 @@ pub(crate) fn apply() {
     }
 }
 
-/// `larp nvprofile`: [`ensure`], said in one line on standard output. The
-/// exit code: 0 the setting is set (now or before), 1 a step failed, 2 the
-/// write needs administrator rights, 3 nothing to do here (no NVIDIA
-/// driver settings).
-pub fn command() -> i32 {
+/// `larp nvprofile [--mb MB]`: [`ensure`], said in one line on standard
+/// output; with `--mb`, the heap is `MB` MiB instead, set to that size
+/// whether the profile has less or more. The exit code: 0 the setting is set
+/// (now or before), 1 a step failed, 2 the write needs administrator rights,
+/// 3 nothing to do here (no NVIDIA driver settings).
+pub fn command(mb: Option<u32>) -> i32 {
     let path = std::env::current_exe().map_or_else(|_| "this program".to_owned(), |p| p.display().to_string());
-    match ensure() {
+    let asked = mb.map(|mb| mb << 20);
+    match ensure_with(|before| asked.unwrap_or_else(|| before.max(NEEDED))) {
         Outcome::NotHere(why) => {
             println!("NVIDIA driver profile: nothing to set here ({why})");
             3
