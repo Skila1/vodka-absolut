@@ -195,6 +195,7 @@ export interface Bindings {
   vehicleAutoCenter: AutoCenterMode
   nativeActions: boolean
   wheelWeaponSwitch: boolean
+  autoPadLayout: boolean
   sprintMode: SprintMode
   keys: Record<string, string[]>
 }

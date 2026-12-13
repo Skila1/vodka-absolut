@@ -1,4 +1,6 @@
 export default {
+  "Follow In-Game Controller Layout": "Seguir el diseño de mando del juego",
+  "Remaps on-foot and driving keys to follow the active controller preset. Turn off to send bindings.ini buttons directly.": "Reasigna las teclas a pie y al conducir según el ajuste de mando activo. Desactívalo para enviar los botones de bindings.ini directamente.",
   "Aircraft Pitch Forward": "Bajar el morro",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "Baja el morro. Asigna ambas direcciones de cabeceo para controlar el empuje con las teclas de avance y retroceso.",
   "Aircraft Pitch Back": "Subir el morro",

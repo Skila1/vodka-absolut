@@ -67,6 +67,7 @@ enum ControlRow {
     VehicleAutoCenter,
     NativeActions,
     WheelWeaponSwitch,
+    AutoPadLayout,
     PromptStyle,
     Bind(usize),
     ResetDefaults,
@@ -82,6 +83,7 @@ fn control_rows() -> Vec<ControlRow> {
         ControlRow::VehicleAutoCenter,
         ControlRow::NativeActions,
         ControlRow::WheelWeaponSwitch,
+        ControlRow::AutoPadLayout,
         ControlRow::PromptStyle,
     ];
     for i in 0..mnk::CONTROLS.len() {
@@ -340,7 +342,8 @@ fn control_choice_count(row: ControlRow) -> usize {
         ControlRow::InvertY
         | ControlRow::KeyboardDriving
         | ControlRow::NativeActions
-        | ControlRow::WheelWeaponSwitch => 2,
+        | ControlRow::WheelWeaponSwitch
+        | ControlRow::AutoPadLayout => 2,
         ControlRow::SprintMode => mnk::SprintMode::ALL.len(),
         ControlRow::VehicleAutoCenter => 3,
         ControlRow::PromptStyle => mnk::PromptMode::ALL.len(),
@@ -365,6 +368,7 @@ fn control_current_idx(row: ControlRow) -> usize {
         },
         ControlRow::NativeActions => usize::from(mnk::native_actions_enabled()),
         ControlRow::WheelWeaponSwitch => usize::from(mnk::wheel_weapon_switch_enabled()),
+        ControlRow::AutoPadLayout => usize::from(mnk::auto_pad_layout_enabled()),
         ControlRow::PromptStyle => mnk::PromptMode::ALL
             .iter()
             .position(|&m| m == mnk::prompt_mode())
@@ -384,7 +388,8 @@ fn control_choice_text(row: ControlRow, idx: usize) -> String {
         ControlRow::InvertY
         | ControlRow::KeyboardDriving
         | ControlRow::NativeActions
-        | ControlRow::WheelWeaponSwitch => {
+        | ControlRow::WheelWeaponSwitch
+        | ControlRow::AutoPadLayout => {
             if idx != 0 { "on" } else { "off" }.to_owned()
         }
         ControlRow::SprintMode => mnk::SprintMode::ALL
@@ -462,6 +467,16 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
             mnk::set_wheel_weapon_switch_enabled(on).map(|p| {
                 format!(
                     "WheelWeaponSwitch -> {} ({})",
+                    if on { "on" } else { "off" },
+                    file_label(&p)
+                )
+            })
+        }
+        ControlRow::AutoPadLayout => {
+            let on = idx != 0;
+            mnk::set_auto_pad_layout_enabled(on).map(|p| {
+                format!(
+                    "AutoPadLayout -> {} ({})",
                     if on { "on" } else { "off" },
                     file_label(&p)
                 )
@@ -768,6 +783,12 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
             if mnk::wheel_weapon_switch_enabled() { "on" } else { "off" }.to_owned(),
             "now",
             "Scroll wheel cycles weapons on foot and items inside Weapon Wheel (Map zoom and Menus unaffected).",
+        ),
+        ControlRow::AutoPadLayout => (
+            "Follow pad layout",
+            if mnk::auto_pad_layout_enabled() { "on" } else { "off" }.to_owned(),
+            "now",
+            "Remap on-foot and driving keys to follow the active controller preset. Turn off to send bindings.ini buttons directly.",
         ),
         ControlRow::PromptStyle => (
             "Button prompts",
@@ -1131,5 +1152,12 @@ mod tests {
             assert!(def.about.starts_with("Experimental"), "{key}");
             assert!(def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{key}");
         }
+    }
+
+    #[test]
+    fn auto_pad_layout_control_row_fits_the_panel() {
+        let (label, _, _, about) = control_row_view(ControlRow::AutoPadLayout);
+        assert!(label.chars().count() < usize::from(VALUE_AT - LABEL_AT));
+        assert!(wrap(about, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS);
     }
 }

@@ -2258,6 +2258,9 @@ function renderKeybindsTab(): string {
         ${renderBindingSwitch('wheelWeaponSwitch', 'Scroll-Wheel Weapon Switch',
           'Scroll wheel cycles weapons on foot and items inside the Weapon Wheel (Map zoom and Menus unaffected).')}
 
+        ${renderBindingSwitch('autoPadLayout', 'Follow In-Game Controller Layout',
+          'Remaps on-foot and driving keys to follow the active controller preset. Turn off to send bindings.ini buttons directly.')}
+
         ${renderBindingSwitch('keyboardDriving', 'Per-Seat Keyboard Driving & Aircraft',
           'W/S gas and brake, Space for handbrake, boat jump or cinematic Auto Drive. In flight, W/S control throttle, Shift/Ctrl pitch, Q/E yaw and G landing gear. F5 toggles keyboard driving.')}
 
@@ -4458,6 +4461,7 @@ function wireEvents(): void {
         | 'keyboardDriving'
         | 'nativeActions'
         | 'wheelWeaponSwitch'
+        | 'autoPadLayout'
       bindingsState[key] = (target as HTMLInputElement).checked
       void persistBindings(t('Saved'))
     } else if (target.dataset.kbNum && bindingsState) {

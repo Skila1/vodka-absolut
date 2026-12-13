@@ -1,4 +1,6 @@
 export default {
+  "Follow In-Game Controller Layout": "Dopasuj do układu kontrolera w grze",
+  "Remaps on-foot and driving keys to follow the active controller preset. Turn off to send bindings.ini buttons directly.": "Przemapowuje klawisze pieszo i w pojazdach zgodnie z aktywnym układem kontrolera. Wyłącz, aby wysyłać przyciski z bindings.ini bezpośrednio.",
   "Aircraft Pitch Forward": "Opuść dziób",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "Opuszcza dziób. Przypisz oba kierunki pochylenia, aby sterować ciągiem za pomocą klawiszy ruchu do przodu i do tyłu.",
   "Aircraft Pitch Back": "Unieś dziób",

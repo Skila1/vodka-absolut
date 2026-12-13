@@ -1,6 +1,8 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Follow In-Game Controller Layout": "Suivre la disposition de manette du jeu",
+  "Remaps on-foot and driving keys to follow the active controller preset. Turn off to send bindings.ini buttons directly.": "Réassigne les touches à pied et en véhicule selon le préréglage de manette actif. Désactivez cette option pour envoyer directement les boutons de bindings.ini.",
   "Aircraft Pitch Forward": "Piquer",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "Baisse le nez de l’appareil. Assignez les deux sens du tangage pour régler la poussée avec les touches avancer et reculer.",
   "Aircraft Pitch Back": "Cabrer",

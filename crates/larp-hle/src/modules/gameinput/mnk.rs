@@ -452,6 +452,7 @@ KeyboardDriving = 1
 VehicleAutoCenter = auto
 NativeActions = 1
 WheelWeaponSwitch = 1
+AutoPadLayout = 1
 Headlights = H
 QuickThrow = G
 SwitchShoulder = X
@@ -544,6 +545,7 @@ struct Bindings {
     aim: AimSettings,
     vehicle: VehicleSettings,
     native_actions: NativeActionSettings,
+    auto_pad_layout: bool,
     prompts: PromptMode,
     /// 1-button Focus / Special (`LS + RS` simultaneously; default CapsLock).
     focus: Vec<u8>,
@@ -877,6 +879,7 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
         aim: AimSettings::default(),
         vehicle: VehicleSettings::default(),
         native_actions: NativeActionSettings::default(),
+        auto_pad_layout: true,
         prompts: PromptMode::default(),
         focus: vec![0x14],
         handbrake: 0x20,
@@ -950,6 +953,10 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
         }
         if out.eq_ignore_ascii_case("WheelWeaponSwitch") || out.eq_ignore_ascii_case("wheel_weapon_switch") {
             b.native_actions.wheel_weapon_switch = flag(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("AutoPadLayout") || out.eq_ignore_ascii_case("auto_pad_layout") {
+            b.auto_pad_layout = flag(input).ok_or_else(err)?;
             continue;
         }
         let mut single = || {
@@ -1277,8 +1284,13 @@ impl LiveStore {
         crate::mouselook::set_invert_y(b.aim.invert_y);
         crate::vehicle::set_keyboard_driving(b.vehicle.keyboard_driving);
         crate::vehicle::set_auto_center_mode(b.vehicle.auto_center);
+        let sync_layout = b.auto_pad_layout != snapshot.auto_pad_layout;
+        let auto_pad_layout = b.auto_pad_layout;
         *snapshot = Arc::new(b);
         CONFIG_REV.fetch_add(1, Release);
+        if sync_layout {
+            crate::native_actions::sync_auto_pad_layout(auto_pad_layout);
+        }
     }
 }
 
@@ -1413,7 +1425,12 @@ pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     bound_keys_of(&b)
 }
 
+fn effective_pad_layout(b: &Bindings, layout: PadLayout) -> PadLayout {
+    if b.auto_pad_layout { layout } else { PadLayout::default() }
+}
+
 fn driving_caps(b: &Bindings, seat: Seat, layout: PadLayout) -> larp_game::prompts::KeyCapLayout {
+    let layout = effective_pad_layout(b, layout);
     // Boats free the handbrake binding. If it becomes the first usable fire
     // key, reuse its prebuilt cap at the actual fire destination.
     let boat_fire = seat == Seat::BoatDriver && b.handbrake != 0
@@ -1613,6 +1630,14 @@ pub(crate) fn wheel_weapon_switch_enabled() -> bool {
 
 pub(crate) fn set_wheel_weapon_switch_enabled(on: bool) -> Result<PathBuf, String> {
     mutate_key("WheelWeaponSwitch", &["wheel_weapon_switch"], if on { "1" } else { "0" })
+}
+
+pub(crate) fn auto_pad_layout_enabled() -> bool {
+    load_bindings().is_some_and(|b| b.auto_pad_layout)
+}
+
+pub(crate) fn set_auto_pad_layout_enabled(on: bool) -> Result<PathBuf, String> {
+    mutate_key("AutoPadLayout", &["auto_pad_layout"], if on { "1" } else { "0" })
 }
 
 pub(crate) fn format_binding(control_key: &str) -> String {
@@ -1979,8 +2004,9 @@ fn eval_pad(
     ui_pad: PadState,
     sprint_buttons: u32,
     mouse_stick: [f32; 2],
-    gameplay_controls: GameplayControls,
+    mut gameplay_controls: GameplayControls,
 ) -> PadState {
+    gameplay_controls.layout = effective_pad_layout(b, gameplay_controls.layout);
     let in_world = ui == UiMode::None;
     // Flight axes and gear remain available during Quick Navigation. Only
     // yaw and the Space override yield to the overlay.
@@ -2397,11 +2423,13 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
     let on_foot = foot_gameplay && !any_cinematic && !minigame_override && !analog;
     let mut gameplay_controls = GameplayControls::default();
     if on_foot {
-        gameplay_controls.layout = crate::native_actions::pad_layout(Seat::None);
+        gameplay_controls.layout =
+            effective_pad_layout(b, crate::native_actions::pad_layout(Seat::None));
         gameplay_controls.shoulder_bound = crate::native_actions::shoulder_bound();
         gameplay_controls.sprint_tap_release = sprint_tap_release && !unlocked && !positional_stick;
     } else if in_world && driving && !radial_wheel && !quick_nav && !any_cinematic {
-        gameplay_controls.layout = crate::native_actions::pad_layout(seat);
+        gameplay_controls.layout =
+            effective_pad_layout(b, crate::native_actions::pad_layout(seat));
     }
     // Select pre-rendered keyboard labels for these routes. Menus, the
     // quick-nav overlay, aircraft, F5 and physical pads retain their own icons.
@@ -3486,6 +3514,83 @@ mod tests {
         assert_eq!(press(0xa2, stock).buttons, LEFT_STICK);
         assert_eq!(press(2, stock).left_trigger, 1.0);
         assert_eq!(press(b'X', stock).buttons, X);
+    }
+
+    #[test]
+    fn auto_pad_layout_off_keeps_bindings_literal_on_foot_and_while_driving() {
+        assert!(parse(DEFAULT_BINDINGS_INI).unwrap().auto_pad_layout);
+        assert!(parse("A = Space\n").unwrap().auto_pad_layout);
+        assert!(!parse("auto_pad_layout = off\nA = Space\n").unwrap().auto_pad_layout);
+        assert!(parse("AutoPadLayout = maybe\nA = Space\n").is_err());
+
+        // Issue #1202: Standard-scheme bindings stay literal when AutoPadLayout = 0
+        // even when an active non-identity PadLayout is reported.
+        let b = parse(
+            "AutoPadLayout = 0\nLS = Shift\nA = Space, Enter\nB = Ctrl, Backspace\nX = R, X\nLT = Mouse2\n",
+        )
+        .unwrap();
+        assert!(!b.auto_pad_layout);
+        let swapped_foot = GameplayControls {
+            layout: PadLayout::with_routes(&[(6, 10), (5, 7), (7, 6), (10, 5), (9, 8)]),
+            ..Default::default()
+        };
+        let press = |vk| {
+            let keys = [ks(vk)];
+            eval_pad(
+                &b,
+                |k| key_held(&keys, k),
+                &keys,
+                Seat::None,
+                false,
+                false,
+                UiMode::None,
+                PadState::default(),
+                0,
+                [0.0; 2],
+                swapped_foot,
+            )
+        };
+        assert_eq!(press(0xa0).buttons, LEFT_STICK);
+        assert_eq!(press(0x20).buttons, A);
+        assert_eq!(press(0xa2).buttons, B);
+        assert_eq!(press(b'R').buttons, X);
+        let aim = press(2);
+        assert_eq!(aim.buttons, 0);
+        assert_eq!(aim.left_trigger, 1.0);
+
+        let drive_b = parse(
+            "AutoPadLayout = 0\nHorn = H\nHandbrake = J\nMoveUp = W\nMoveDown = S\nRT = Mouse1\n",
+        )
+        .unwrap();
+        let swapped_drive = GameplayControls {
+            layout: PadLayout::with_routes(&[(10, 6), (6, 10), (12, 7), (11, 12)]),
+            ..Default::default()
+        };
+        let caps = driving_caps(&drive_b, Seat::Driver, swapped_drive.layout);
+        assert_eq!(caps.driving_label(6), Some(6));
+        assert_eq!(caps.driving_label(10), Some(10));
+        assert_eq!(caps.driving_label(11), Some(11));
+        assert_eq!(caps.driving_label(12), Some(12));
+        let drive = |keys: &[u8]| {
+            eval_pad(
+                &drive_b,
+                |key| keys.contains(&key),
+                &[],
+                Seat::Driver,
+                false,
+                false,
+                UiMode::None,
+                PadState::default(),
+                0,
+                [0.0; 2],
+                swapped_drive,
+            )
+        };
+        assert_eq!(drive(&[b'H']).buttons, LEFT_STICK);
+        assert_eq!(drive(&[b'J']).buttons, A);
+        let pad = drive(&[b'W', 1]);
+        assert_eq!((pad.buttons, pad.right_trigger), (RIGHT_SHOULDER, 1.0));
+        assert_eq!(drive(&[b'S']).left_trigger, 1.0);
     }
 
     #[test]

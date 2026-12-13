@@ -627,6 +627,14 @@ pub(crate) fn pad_layout(seat: Seat) -> PadLayout {
     PadLayout::for_seat(LAYOUT.load(Ordering::Acquire), seat)
 }
 
+pub(crate) fn sync_auto_pad_layout(enabled: bool) {
+    if enabled {
+        FORCE_RESCAN.store(true, Ordering::Release);
+    } else {
+        LAYOUT.store(0, Ordering::Release);
+    }
+}
+
 pub(crate) fn shoulder_bound() -> bool {
     KBM_SUBSCRIBED.load(Ordering::Acquire)
         && (SLOT_USES_BUTTON[SLOT_SWITCH_SHOULDER].load(Ordering::Acquire)
@@ -675,6 +683,7 @@ pub fn install_for(blake3_hex: &str, base: usize) {
             tracing::info!(
                 native_actions = cfg.enabled,
                 wheel_weapon_switch = cfg.wheel_weapon_switch,
+                auto_pad_layout = mnk::auto_pad_layout_enabled(),
                 "native actions: hooked input update (instant minigame context + surgical PC actions)"
             );
         }
@@ -700,8 +709,10 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
         let in_world = crate::vehicle::in_world() && crate::mouselook::menu_or_paused().is_none();
         let seat = if in_world { crate::vehicle::seat() } else { Seat::None };
         let on_foot = in_world && seat == Seat::None;
-        let layout_seat = (on_foot || (crate::vehicle::keyboard_driving()
-            && matches!(seat, Seat::Driver | Seat::BoatDriver))).then_some(seat);
+        let auto_pad_layout = mnk::auto_pad_layout_enabled();
+        let layout_seat = (auto_pad_layout
+            && (on_foot || (crate::vehicle::keyboard_driving()
+                && matches!(seat, Seat::Driver | Seat::BoatDriver)))).then_some(seat);
         let vehicle_aim_seat = (cfg.enabled
             && crate::vehicle::keyboard_driving()
             && matches!(seat, Seat::Driver | Seat::BoatDriver | Seat::Passenger))
@@ -745,7 +756,10 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
                 );
             }
             let patch_native = cfg.enabled && subscribed;
-            if changed {
+            if !auto_pad_layout {
+                LAYOUT.store(0, Ordering::Release);
+                st.logged_layouts = Default::default();
+            } else if changed {
                 LAYOUT.store(0, Ordering::Release);
             }
             if (due_scan || changed) && (layout_seat.is_some() || patch_native) {

@@ -1,4 +1,6 @@
 export default {
+  "Follow In-Game Controller Layout": "Seguir o layout de controle do jogo",
+  "Remaps on-foot and driving keys to follow the active controller preset. Turn off to send bindings.ini buttons directly.": "Remapeia as teclas a pé e dirigindo conforme a predefinição de controle ativa. Desative para enviar os botões de bindings.ini diretamente.",
   "Aircraft Pitch Forward": "Baixar o nariz",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "Baixa o nariz da aeronave. Atribua os dois sentidos de arfagem para controlar a potência com as teclas de avançar e recuar.",
   "Aircraft Pitch Back": "Levantar o nariz",

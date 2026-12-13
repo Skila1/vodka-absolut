@@ -1,4 +1,6 @@
 export default {
+  "Follow In-Game Controller Layout": "Oyun İçi Kontrolcü Düzenini İzle",
+  "Remaps on-foot and driving keys to follow the active controller preset. Turn off to send bindings.ini buttons directly.": "Yaya ve sürüş tuşlarını etkin kontrolcü düzenine göre yeniden eşler. bindings.ini düğmelerini doğrudan göndermek için kapatın.",
   "Aircraft Pitch Forward": "Burnu aşağı indir",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "Burnu aşağı indirir. İleri ve geri tuşlarıyla gazı ayarlamak için her iki yunuslama yönüne de tuş atayın.",
   "Aircraft Pitch Back": "Burnu yukarı kaldır",

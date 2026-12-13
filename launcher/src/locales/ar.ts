@@ -1,4 +1,6 @@
 export default {
+  "Follow In-Game Controller Layout": "اتباع تخطيط وحدة التحكم داخل اللعبة",
+  "Remaps on-foot and driving keys to follow the active controller preset. Turn off to send bindings.ini buttons directly.": "يعيد تعيين مفاتيح المشي والقيادة لتتبع إعداد وحدة التحكم النشط. أوقفه لإرسال أزرار bindings.ini مباشرة.",
   "Aircraft Pitch Forward": "خفض مقدمة الطائرة",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "اخفض مقدمة الطائرة. عيّن مفتاحين للتحكم في الميل لاستخدام مفتاحي التقدم والتراجع للتحكم في الدفع.",
   "Aircraft Pitch Back": "رفع مقدمة الطائرة",
