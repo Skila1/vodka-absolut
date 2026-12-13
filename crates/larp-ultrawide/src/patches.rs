@@ -298,12 +298,17 @@ fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, 
         // A fork may have sized these already (Dar***'s Series X 1440 output: 94 MB): take its `mov eax/ecx` as the
         // expected bytes and never shrink either pool. A grown Series X pool also holds the UI plane's two buffers, as
         // Series S's does (2560x1080 with its 5120x2160 UI: int3 at +0x56a2afd in 94 MB), so size it by the same rule.
+        // VODKA's UI layout puts that plane in this block at every output but 4K, so a stock Series X pool grows too:
+        // when this ran before VODKA's own budget patch, Series X kept 64 MB, VODKA then sized only its `mov ecx` for
+        // LARP_RESOLUTION (94 MB at 2560x1440) and the ultrawide output hit that int3 (#299). Grown here, both sites
+        // differ from stock and VODKA's patch leaves them.
+        let ui_plane_on = (rx, ry) != (3840, 2160);
         let cur_pool = read(0x247ad45, 10)?;
         let expected_pool = if cur_pool[0] == 0xb8 && cur_pool[5] == 0xb9 {
             let cur_x = u32::from_le_bytes(cur_pool[6..10].try_into().unwrap());
             pool_s = pool_s.max(u32::from_le_bytes(cur_pool[1..5].try_into().unwrap()));
             pool_x = pool_x.max(cur_x);
-            if cur_x > 0x4000000 {
+            if cur_x > 0x4000000 || ui_plane_on {
                 pool_x = pool_x.max(pool_s);
             }
             cur_pool
@@ -1403,22 +1408,39 @@ mod output_tests {
 
 #[cfg(test)]
 mod pool_tests {
-    fn pool_after(cur: &str) -> Option<Vec<u8>> {
+    fn pool_at(res: (u32, u32), ui: (u32, u32), cur: &str) -> Option<Vec<u8>> {
         let cur = super::hex(cur);
         let read = |at: usize, n: usize| Some(if at == 0x247ad45 { cur.clone() } else { vec![0; n] });
-        let p = super::resolution((2560, 1080), (5120, 2160), None, false, &read)?;
+        let p = super::resolution(res, ui, None, false, &read)?;
         p.into_iter().find(|x| x.0 == 0x247ad45).map(|x| x.2)
+    }
+
+    fn pool_after(cur: &str) -> Option<Vec<u8>> {
+        pool_at((2560, 1080), (5120, 2160), cur)
+    }
+
+    fn pools(new: &[u8]) -> (u32, u32) {
+        (u32::from_le_bytes(new[1..5].try_into().unwrap()), u32::from_le_bytes(new[6..10].try_into().unwrap()))
     }
 
     #[test]
     fn a_fork_sized_pool_is_kept_not_shrunk() {
         // Dar***'s Series X 1440 image: ecx = 94 MB, which also holds the UI plane. Both grow to fit 2560x1080
         // with its 5120x2160 UI (two buffers each, 12 bytes/px: about 168 MB), never below what was there.
-        let new = pool_after("b800002005b90000e005").unwrap();
-        let (s, x) = (u32::from_le_bytes(new[1..5].try_into().unwrap()), u32::from_le_bytes(new[6..10].try_into().unwrap()));
+        let (s, x) = pools(&pool_after("b800002005b90000e005").unwrap());
         assert!(s > 0x5e00000 && x == s, "{s:#x} {x:#x}");
-        // Stock Series X (64 MB, UI plane elsewhere) stays as it was.
-        assert_eq!(pool_after("b800002005b900000004").unwrap()[6..], 0x4000000u32.to_le_bytes());
+    }
+
+    #[test]
+    fn stock_series_x_pool_grows_unless_4k() {
+        // #299: run before VODKA's budget patch, a stock Series X pool (64 MB) must still hold the UI plane.
+        let (s, x) = pools(&pool_after("b800002005b900000004").unwrap());
+        assert!(s > 0x5e00000 && x == s, "{s:#x} {x:#x}");
+        let (s, x) = pools(&pool_at((3440, 1440), (5160, 2160), "b800002005b900000004").unwrap());
+        assert!(x >= 0x8000000 && x == s, "3440x1440 needs 128 MB: {s:#x} {x:#x}");
+        // At 4K the UI plane is off: Series X gets its two 4K buffers only, not Series S's UI-plane size.
+        let (s, x) = pools(&pool_at((3840, 2160), (3840, 2160), "b800002005b900000004").unwrap());
+        assert!(x == 0x5200000 && x < s, "{s:#x} {x:#x}");
     }
 
     #[test]
