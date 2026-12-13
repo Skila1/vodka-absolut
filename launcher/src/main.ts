@@ -7,7 +7,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { open } from '@tauri-apps/plugin-dialog'
+import { open, save } from '@tauri-apps/plugin-dialog'
 import {
   advancedEngineFields,
   allowsNative,
@@ -145,6 +145,7 @@ let values: Values = {}
 let definitions = new Map<string, Definition>()
 let process: ProcessStatus | undefined
 let starting = false
+let editingProfile = false
 let stopping = false
 let runtimeBusy = false
 let runtimeLoading = false
@@ -616,6 +617,7 @@ function reportSaveFailure(error: unknown): void {
 }
 
 function saveConfig(flashLabel?: string, cacheDir?: string): Promise<void> {
+  if (Object.keys(boot.defaultLaunch).some(key => isLaunchModified(key as keyof LaunchOptions))) forkDefaultProfile()
   const snapshot = structuredClone(config)
   savingCount++
   updateSyncPill()
@@ -638,7 +640,7 @@ function saveConfig(flashLabel?: string, cacheDir?: string): Promise<void> {
   return write
 }
 
-function flushSettingWrites(flashLabel?: string): Promise<void> {
+function flushSettingWrites(flashLabel?: string, requireSuccess = false): Promise<void> {
   window.clearTimeout(settingFlushTimer)
   settingFlushTimer = undefined
   const batch = { ...pendingSettingWrites }
@@ -647,7 +649,9 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
   pendingSettingWrites = {}
 
   if (!config.paths.dataDir) {
-    reportSaveFailure(t('Configure Data Directory in Settings → Game & Paths to save settings.ini.'))
+    const message = t('Configure Data Directory in Settings → Game & Paths to save settings.ini.')
+    reportSaveFailure(message)
+    if (requireSuccess) return Promise.reject(new Error(message))
     return Promise.resolve()
   }
 
@@ -655,7 +659,13 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
   const request = ++settingsRequest
   updateSyncPill()
   const dataDir = config.paths.dataDir
-  const write = settingsQueue.then(() => invoke<Values>('save_settings', { dataDir, changes: batch }))
+  const profileSave = Object.values(batch).some(value => value !== 'default') && forkDefaultProfile()
+    ? saveConfig()
+    : Promise.resolve()
+  const write = settingsQueue.then(async () => {
+    await profileSave
+    return invoke<Values>('save_settings', { dataDir, changes: batch })
+  })
   let failed = false
   settingsQueue = write
     .then(result => {
@@ -672,7 +682,7 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
       updateSyncPill()
       if (failed) void refreshSettings()
     })
-  return settingsQueue
+  return requireSuccess ? write.then(() => undefined) : settingsQueue
 }
 
 function saveTitleSetting(key: string, nextValue: string, label?: string, debounceMs = 0): void {
@@ -906,7 +916,7 @@ function updateChrome(): void {
         : t('Play')
     quickLaunch.innerHTML = `${isRunning ? icons.stop : icons.play}<span>${esc(label)}</span>`
     quickLaunch.classList.toggle('is-running', isRunning)
-    quickLaunch.disabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && !ready)
+    quickLaunch.disabled = editingProfile || stopping || starting || runtimeBusy || updateInstalling || (!isRunning && !ready)
     quickLaunch.title = !isRunning && !ready ? t('Finish setup on the Play page first') : ''
   }
 
@@ -915,10 +925,17 @@ function updateChrome(): void {
   updateSyncPill()
   drawUpdateUi()
 
+  const profileSelect = el<HTMLSelectElement>('play-profile')
+  const profileControls = el<HTMLFieldSetElement>('profile-controls')
+  if (profileSelect) profileSelect.disabled = profileEditBlocked()
+  if (profileControls) profileControls.disabled = profileEditBlocked()
+  const pane = el('pane')
+  if (pane) pane.inert = editingProfile
+
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-process]')) {
     const kind = btn.dataset.process as ProcessKind
     const valid = pathsReady(kind, pathStates)
-    btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !valid
+    btn.disabled = editingProfile || isBusyProcess() || runtimeBusy || updateInstalling || !valid
     if (kind === 'shaders') {
       btn.title = valid ? t("Translate and cache the game's shaders ahead of play") : t('Finish setup on the Play page first')
     }
@@ -1429,6 +1446,22 @@ function renderPlay(): string {
             <div class="shader-counter"><dt>${tx('Elapsed')}</dt><dd id="shader-c-elapsed">00:00</dd></div>
           </dl>
         </div>
+
+      <section class="quick-card" aria-label="${esc(t('Profiles'))}">
+        <div class="section-head">
+          <h2 class="section-title">${esc(t('Profiles'))}</h2>
+          <button type="button" class="link-btn" data-action="manage-profiles">${esc(t('Manage profiles'))}${icons.arrowRight}</button>
+        </div>
+        <div class="quick-grid">
+          <div class="quick-item">
+            <div class="quick-copy">
+              <label class="quick-label" for="play-profile">${esc(t('Settings profile'))}</label>
+              <small class="quick-hint">${esc(t('Select a profile to use its saved launcher settings the next time the game starts.'))}</small>
+            </div>
+            <div class="quick-pair">${renderProfileSelect('play-profile')}</div>
+          </div>
+        </div>
+      </section>
 
       <section class="quick-card" aria-label="${tx('Quick graphics settings')}">
         <div class="section-head">
@@ -2530,6 +2563,30 @@ function renderSettings(): string {
     </div>`
 }
 
+function renderProfileControls(): string {
+  const isDefault = config.active_profile === 'Default' ? ' disabled' : ''
+  return `<fieldset class="profile-controls" id="profile-controls">
+        <p class="profile-note">
+          ${esc(t('Keep a separate settings profile for each way you play.'))}<br>
+          ${esc(t('Changes save automatically to the selected profile.'))}
+        </p>
+        <form class="profile-editor" id="new-profile" hidden>
+          <input class="input" id="profile-name" maxlength="40" required
+            aria-label="${esc(t('Profile name'))}" placeholder="${esc(t('Profile name'))}">
+          <button type="submit" class="btn sm icon-only primary" aria-label="${esc(t('Save profile'))}" title="${esc(t('Save profile'))}">${icons.check}</button>
+        </form>
+        ${renderProfileSelect('settings-profile')}
+        <button type="button" class="btn sm icon-only" data-action="profile-import"
+          aria-label="${esc(t('Import profile'))}" title="${esc(t('Import profile'))}">${icons.download}</button>
+        <button type="button" class="btn sm icon-only" data-action="profile-export"
+          aria-label="${esc(t('Export profile'))}" title="${esc(t('Export profile'))}">${icons.upload}</button>
+        <button type="button" class="btn sm icon-only" data-action="profile-rename"
+          aria-label="${esc(t('Rename profile'))}" title="${esc(t('Rename profile'))}"${isDefault}>${icons.edit}</button>
+        <button type="button" class="btn sm icon-only" data-action="profile-delete"
+          aria-label="${esc(t('Delete profile'))}" title="${esc(t('Delete profile'))}"${isDefault}>${icons.trash}</button>
+      </fieldset>`
+}
+
 function syncSliderInPlace(key: string): void {
   const current = settingValue(key)
   const slider = document.querySelector<HTMLInputElement>(`input[data-slider="${CSS.escape(key)}"]`)
@@ -2993,6 +3050,11 @@ function renderPane(): void {
   const pane = el('pane')
   if (!canvas || !pane) return
 
+  const profiles = el('settings-profile-bar')
+  if (profiles) {
+    profiles.hidden = tab !== 'Settings'
+    profiles.innerHTML = tab === 'Settings' ? renderProfileControls() : ''
+  }
   canvas.classList.toggle('is-console', tab === 'Console')
   pane.setAttribute('aria-labelledby', 'tab-' + tab)
 
@@ -3260,7 +3322,7 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
 }
 
 async function launchProcess(kind: ProcessKind): Promise<void> {
-  if (isBusyProcess() || runtimeBusy || modsBusy || updateInstalling) return
+  if (editingProfile || isBusyProcess() || runtimeBusy || modsBusy || updateInstalling) return
   if (!pathsReady(kind, pathStates)) return
   starting = true
   resetLiveMetrics(kind)
@@ -3453,6 +3515,67 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
 /* ============================================================================
  * Settings Mutation & Presets
  * ============================================================================ */
+
+function profileEditBlocked(): boolean {
+  return editingProfile || isBusyProcess() || runtimeBusy || updateInstalling
+}
+
+function renderProfileSelect(id: string): string {
+  const names = [...new Set(['Default', config.active_profile, ...Object.keys(config.profiles)])].sort((a, b) => a.localeCompare(b))
+  return `<div class="select-wrap">
+    <select id="${id}" class="select-native" data-profile-select aria-label="${esc(t('Settings profile'))}">
+      ${names.map(name => `<option value="${esc(name)}"${name === config.active_profile ? ' selected' : ''}>${esc(name)}</option>`).join('')}
+      <option value="">${esc(t('New Profile'))}</option>
+    </select>
+    <span class="select-chevron" aria-hidden="true">${icons.chevron}</span>
+  </div>`
+}
+
+function forkDefaultProfile(): boolean {
+  if (config.active_profile !== 'Default') return false
+  const names = Object.keys(config.profiles).map(name => name.toLowerCase())
+  let index = 1
+  while (names.includes(`profile ${index}`)) index++
+  config.active_profile = `Profile ${index}`
+  renderPane()
+  return true
+}
+
+function showProfileEditor(kind: 'create' | 'rename'): void {
+  const form = el<HTMLFormElement>('new-profile')
+  const input = el<HTMLInputElement>('profile-name')
+  if (!form || !input || profileEditBlocked()) return
+  form.dataset.kind = kind
+  form.hidden = false
+  input.value = kind === 'rename' ? config.active_profile : ''
+  input.focus()
+  input.select()
+}
+
+type ProfileAction = { kind: 'create' | 'import' | 'rename' | 'select'; name: string } | { kind: 'delete' }
+
+async function editProfile(action: ProfileAction): Promise<void> {
+  if (profileEditBlocked()) return
+  editingProfile = true
+  updateChrome()
+  try {
+    await flushSettingWrites(undefined, true)
+    await configQueue
+    const [next, titleSettings] = await invoke<[Config, Values]>('edit_profile', { config, action })
+    settingsRequest++
+    config = next
+    values = titleSettings
+    renderPane()
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    for (const select of document.querySelectorAll<HTMLSelectElement>('[data-profile-select]')) {
+      select.value = config.active_profile
+    }
+    editingProfile = false
+    updateChrome()
+  }
+}
 
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
   Object.assign(config.launch, { [key]: value })
@@ -3958,6 +4081,39 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       capturingBind = null
       await refreshBindings(true)
       break
+    case 'manage-profiles':
+      selectTab('Settings')
+      el('settings-profile')?.focus()
+      break
+    case 'profile-import': {
+      if (profileEditBlocked()) break
+      const path = await open({ filters: [{ name: 'JSON', extensions: ['json'] }] })
+      if (typeof path === 'string') await editProfile({ kind: 'import', name: path })
+      break
+    }
+    case 'profile-export': {
+      if (profileEditBlocked()) break
+      const selected = config.active_profile
+      const filename = selected.replace(/[<>:"/\\|?*\x00-\x1f]/g, '-').replace(/[. ]+$/, '') || 'profile'
+      const reserved = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)|^launcher-config$/i.test(filename)
+      const path = await save({
+        defaultPath: `${reserved ? 'vodka-' : ''}${filename}.json`,
+        filters: [{ name: 'JSON', extensions: ['json'] }],
+      })
+      if (path && !profileEditBlocked() && selected === config.active_profile) {
+        if (selected !== 'Default') await flushSettingWrites(undefined, true)
+        if (profileEditBlocked() || selected !== config.active_profile) break
+        await invoke('export_profile', { path, config })
+        setNotice(t('Profile exported.'))
+      }
+      break
+    }
+    case 'profile-rename':
+      showProfileEditor('rename')
+      break
+    case 'profile-delete':
+      await editProfile({ kind: 'delete' })
+      break
     case 'reset-tab':
       await resetActiveSettingsTab()
       break
@@ -4309,6 +4465,9 @@ function wireEvents(): void {
   app.addEventListener('click', async event => {
     const target = event.target as HTMLElement
 
+    const profileForm = el('new-profile')
+    if (profileForm && !target.closest('#profile-controls')) profileForm.hidden = true
+
     if (target.id === 'drawer-backdrop') {
       setPaletteOpen(false)
       return
@@ -4437,10 +4596,36 @@ function wireEvents(): void {
     }
   })
 
+  app.addEventListener('focusout', event => {
+    const form = el('new-profile')
+    if (!editingProfile && form?.contains(event.target as Node) && !form.contains(event.relatedTarget as Node | null)) {
+      form.hidden = true
+    }
+  })
+
+  app.addEventListener('submit', event => {
+    const form = event.target as HTMLFormElement
+    if (form.id !== 'new-profile') return
+    event.preventDefault()
+    const input = el<HTMLInputElement>('profile-name')
+    if (input) void editProfile({ kind: form.dataset.kind === 'rename' ? 'rename' : 'create', name: input.value })
+  })
+
   app.addEventListener('change', event => {
     if (updateInstalling) return
     const target = event.target as HTMLInputElement | HTMLSelectElement
-    if (target.dataset.mod && target instanceof HTMLInputElement) {
+    if (target.hasAttribute('data-profile-select')) {
+      const form = el('new-profile')
+      if (target.value) {
+        if (form) form.hidden = true
+        void editProfile({ kind: 'select', name: target.value })
+      } else {
+        target.value = config.active_profile
+        if (profileEditBlocked()) return
+        if (target.id === 'play-profile') selectTab('Settings')
+        showProfileEditor('create')
+      }
+    } else if (target.dataset.mod && target instanceof HTMLInputElement) {
       const action: ModChange = JSON.parse(decodeURIComponent(target.dataset.mod))
       const checked = target.checked
       void changeMods(() => setMod(action, checked))
@@ -4589,6 +4774,13 @@ function wireEvents(): void {
         }
         const token = domKeyToToken(event)
         if (token) commitCapturedKey(token)
+        return
+      }
+      const profileForm = el('new-profile')
+      if (event.key === 'Escape' && profileForm && !profileForm.hidden) {
+        event.preventDefault()
+        profileForm.hidden = true
+        el('settings-profile')?.focus()
         return
       }
       if (paletteOpen) {
@@ -4835,6 +5027,7 @@ function mountShell(): void {
               <div id="pane" role="tabpanel"></div>
             </div>
           </main>
+          <div id="settings-profile-bar" hidden></div>
         </div>
       </div>
 
