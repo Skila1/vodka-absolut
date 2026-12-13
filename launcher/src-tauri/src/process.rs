@@ -463,6 +463,13 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.env("LARP_MNK_BINDINGS", bindings);
     }
     child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
+    // 覆盖层语言跟启动器一致；"系统默认" 时按 Windows 显示语言解析，
+    // 只有解析结果是简体中文，游戏内覆盖层才用中文，其余保持英文原版。
+    let ui_language = match config.language.as_str() {
+        "auto" | "" => crate::config::system_language().unwrap_or_else(|| "en".into()),
+        other => other.to_string(),
+    };
+    child.env("LARP_UI_LANG", &ui_language);
 
     let launch = &config.launch;
     let saved_settings = crate::settings::load(&paths.data_dir).unwrap_or_default();
@@ -2354,3 +2361,4 @@ mod tests {
         assert_eq!(ps_single_quote("\u{2018}a\u{201A}b\u{201B}"), "'\u{2018}\u{2018}a\u{201A}\u{201A}b\u{201B}\u{201B}'");
     }
 }
+
