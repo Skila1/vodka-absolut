@@ -102,6 +102,8 @@ pub struct LaunchOptions {
     pub disable_native_mods: bool,
     pub allow_tearing: bool,
     pub vsync: bool,
+    pub hdr_max_nits: Option<u64>,
+    pub hdr_paper_white: Option<u64>,
     pub async_compute: bool,
     pub weather_fix: bool,
     pub gpu_crash_diagnostics: bool,
@@ -147,6 +149,8 @@ impl Default for LaunchOptions {
             disable_native_mods: false,
             allow_tearing: true,
             vsync: false,
+            hdr_max_nits: None,
+            hdr_paper_white: None,
             async_compute: true,
             weather_fix: false,
             gpu_crash_diagnostics: false,
@@ -199,6 +203,11 @@ pub fn system_language() -> Option<String> {
 fn default_language() -> String {
     "auto".into()
 }
+
+/// The engine's ranges for `LARP_HDR_MAX_NITS` and `LARP_HDR_PAPER_WHITE`
+/// (`larp_gpu::hdr`), which it clamps to.
+pub const HDR_MAX_NITS: std::ops::RangeInclusive<u64> = 200..=10_000;
+pub const HDR_PAPER_WHITE: std::ops::RangeInclusive<u64> = 80..=500;
 
 pub const SUPPORTED_LANGUAGES: &[&str] = &[
     "auto", "ar", "en", "zh-CN", "zh-TW", "es", "pt-BR", "fr", "de", "ru", "it", "pl", "tr", "ko",
@@ -460,6 +469,17 @@ impl Config {
             ensure!(
                 value.is_none_or(|amount| (1..=(u64::MAX >> 20)).contains(&amount)),
                 "{label} must be a positive number of MB"
+            );
+        }
+        for (label, value, range) in [
+            ("HDR peak brightness", options.hdr_max_nits, HDR_MAX_NITS),
+            ("HDR paper white", options.hdr_paper_white, HDR_PAPER_WHITE),
+        ] {
+            ensure!(
+                value.is_none_or(|nits| range.contains(&nits)),
+                "{label} must be between {} and {} nits",
+                range.start(),
+                range.end()
             );
         }
         ensure!(
@@ -747,6 +767,27 @@ mod tests {
         let loaded = Config::load(dir.path()).unwrap();
         assert_eq!(loaded.language, "de");
         assert_eq!(loaded.launch.console, "series-x");
+    }
+
+    #[test]
+    fn hdr_brightness_is_unset_by_default_and_kept_in_the_engine_range() {
+        let mut config: Config = serde_json::from_str(r#"{"launch": {}}"#).unwrap();
+        assert_eq!(config.launch.hdr_max_nits, None);
+        assert_eq!(config.launch.hdr_paper_white, None);
+        config.launch.hdr_max_nits = Some(1000);
+        config.launch.hdr_paper_white = Some(200);
+        config.validate().unwrap();
+        config.launch.hdr_paper_white = Some(50);
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "HDR paper white must be between 80 and 500 nits"
+        );
+        config.launch.hdr_paper_white = None;
+        config.launch.hdr_max_nits = Some(20_000);
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "HDR peak brightness must be between 200 and 10000 nits"
+        );
     }
 
     #[test]

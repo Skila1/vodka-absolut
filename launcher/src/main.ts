@@ -428,6 +428,9 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
     return { disabled: true, offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }
   }
+  if (key === 'hdrMaxNits' || key === 'hdrPaperWhite') {
+    if (settingValue('hdr') !== 'on') return { disabled: true, offHint: t('Only when HDR10 is on.') }
+  }
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
     if (up === 'off') return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
   }

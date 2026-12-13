@@ -320,6 +320,8 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MODS_DIR",
     "LARP_NO_TEARING",
     "LARP_VSYNC",
+    "LARP_HDR_MAX_NITS",
+    "LARP_HDR_PAPER_WHITE",
     "LARP_ASYNC_COMPUTE",
     "LARP_WEATHER_FIX",
     "LARP_DS_TRIGGERS",
@@ -564,6 +566,14 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if launch.vsync {
         child.env("LARP_VSYNC", "1");
+    }
+    // HDR brightness: unset leaves the engine's own (the display's reported
+    // peak, 150-nit paper white); it uses them only with HDR10 on.
+    if let Some(nits) = launch.hdr_max_nits {
+        child.env("LARP_HDR_MAX_NITS", nits.to_string());
+    }
+    if let Some(nits) = launch.hdr_paper_white {
+        child.env("LARP_HDR_PAPER_WHITE", nits.to_string());
     }
     if !launch.async_compute {
         child.env("LARP_ASYNC_COMPUTE", "0");
@@ -2284,6 +2294,8 @@ mod tests {
         launch.kept_mips_mb = Some(1024);
         launch.dstorage_cache_gb = Some(4);
         launch.gpu_crash_diagnostics = true;
+        launch.hdr_max_nits = Some(800);
+        launch.hdr_paper_white = Some(200);
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         let speed = child.get_envs().find(|(key, _)| *key == "LARP_DS_TOUCHPAD_MAP_SPEED");
         assert_eq!(speed.and_then(|(_, value)| value), Some("1.05".as_ref()));
@@ -2303,6 +2315,8 @@ mod tests {
             "LARP_DUALSENSE",
             "LARP_DS_SDL",
             "LARP_XBOX_TRIGGERS",
+            "LARP_HDR_MAX_NITS",
+            "LARP_HDR_PAPER_WHITE",
         ] {
             assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
         }

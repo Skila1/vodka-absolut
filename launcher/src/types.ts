@@ -58,6 +58,8 @@ export interface LaunchOptions {
   disableNativeMods: boolean
   allowTearing: boolean
   vsync: boolean
+  hdrMaxNits: number | null
+  hdrPaperWhite: number | null
   asyncCompute: boolean
   weatherFix: boolean
   gpuCrashDiagnostics: boolean
