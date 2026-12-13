@@ -388,7 +388,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         uint group = group_id.x + ud[1].w;
         uint k = (view_dword(cbv_at(e_1_c0, 0u), 0u) & 31u) << 3u;
         uint tile = typed_rw_x(e_0_780, view_dword(raw_const(e_1_20, sh_1_20, k), 0u) + group);
-        tile_x = (tile & 0xffu) << 4u;
+        tile_x = ((tile & 0xffu) | ((tile >> 22u) & 256u)) << 4u;
         tile_y = ((tile >> 8u) & 0xffu) << 4u;
         tile_flags = tile >> 16u;
     }

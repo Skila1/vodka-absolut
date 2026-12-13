@@ -2,6 +2,10 @@
 // an entry means); not part of the translator's identity (`crate::sources`): each
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
 &[
+    // Both reflection pre-passes build the mask used by paint and glass. Preserve
+    // the console wave's decisions across both host waves on 32-lane hardware.
+    (0x7168_dd78_1ca7_efb9, Rule::WaveWide), // CS_RayPrePass_Opaque_SSR
+    (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide), // CS_RayPrePass_Alpha
     // CS_ShadowRenderTiledMiscCB (8 x 16 threads: one 16 x 16-pixel tile of checkerboarded
     // local-light shadows per group, two console waves). Its stripped form (deep
     // `without_skips`, the two host waves exchanging) translates but stands on an RTX 5070 Ti

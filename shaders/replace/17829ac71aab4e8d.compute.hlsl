@@ -124,7 +124,7 @@ void comp_main()
         float _229 = asfloat(heap_srv_raw(_182).Load<uint>(shifted(_182, (_224 >> 2u) * 4 + 0)));
         float4 _232 = heap_rwbuf(min(asuint(asfloat(_39.Load<uint>((min((((_147 + 1920u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[min((asuint(asfloat(heap_srv_raw(_164).Load<uint>(shifted(_164, (min(_137, 2147483584u) >> 2u) * 4 + 0)))) + _117), 134217727u)].xxxx;
         uint _234 = asuint(_232.x);
-        uint _240 = ((_234 & 255u) << 4u) | (12u & (((_91 & 1u) | (6u & _111)) << 2u));
+        uint _240 = (((_234 & 255u) | ((_234 >> 22u) & 256u)) << 4u) | (12u & (((_91 & 1u) | (6u & _111)) << 2u));
         uint _242 = (((_234 >> 8u) & 255u) << 4u) | (12u & (_91 << 1u));
         float _243 = float(_240);
         uint _244 = asuint(_243);

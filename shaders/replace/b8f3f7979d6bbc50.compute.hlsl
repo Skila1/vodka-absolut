@@ -291,7 +291,7 @@ void main(uint3 group_id : SV_GroupID)
         uint fe = list_word(table1, 32u);
         uint fs = view_shift(fe);
         RWByteAddressBuffer fv = ResourceDescriptorHeap[min(fe, NULL_SLOT)];
-        uint value = (y << 8u) | x | (word << 16u);
+        uint value = (y << 8u) | (x & 255u) | ((x & 256u) << 22u) | (word << 16u);
         [unroll]
         for (uint c = 0u; c < 25u; c += 1u)     // 0x1108
         {

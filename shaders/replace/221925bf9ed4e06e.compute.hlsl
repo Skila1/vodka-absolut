@@ -811,7 +811,7 @@ void comp_main()
         uint _223 = WaveReadLaneFirst(asuint(heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_137 + 1920u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[min((asuint(asfloat(heap_ByteAddressBuffer(_181).Load<uint>((min(((_208 < _191) ? _207 : _208), 2147483584u) >> 2u) * 4 + 0))) + (gl_WorkGroupID.x + _93.w)), 134217727u)].xxxx.x));
         _234 = (_223 >> 16u) & 65535u;
         _235 = ((_223 >> 8u) & 255u) << 4u;
-        _236 = (_223 & 255u) << 4u;
+        _236 = ((_223 & 255u) | ((_223 >> 22u) & 256u)) << 4u;
     }
     else
     {
