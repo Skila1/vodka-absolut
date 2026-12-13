@@ -810,7 +810,7 @@ mod tests {
                     .iter()
                     .any(|x| t.to_lowercase().contains(x))
         };
-        assert_eq!(larp_game::settings::SETTINGS.len(), 113);
+        assert_eq!(larp_game::settings::SETTINGS.len(), 119);
         for def in larp_game::settings::SETTINGS {
             let own = own_about(def);
             assert!(!says_when(&own), "{}: {own}", def.key);

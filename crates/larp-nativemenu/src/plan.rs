@@ -241,9 +241,9 @@ mod tests {
     #[test]
     fn every_option_is_a_row_or_left_out_for_a_reason() {
         let plan = plan();
-        assert_eq!(SETTINGS.len(), 113);
+        assert_eq!(SETTINGS.len(), 119);
         assert_eq!(plan.rows.len() + plan.left_out.len(), SETTINGS.len());
-        assert_eq!(plan.rows.len(), 111);
+        assert_eq!(plan.rows.len(), 117);
         let left: Vec<(&str, LeftOut)> = plan.left_out.iter().map(|(d, w)| (d.key, *w)).collect();
         assert_eq!(
             left,
@@ -252,7 +252,7 @@ mod tests {
                 ("frame_warp", LeftOut::IniOnly),
             ]
         );
-        assert_eq!(count(&plan, |r| r.section == Section::Picture), 30);
+        assert_eq!(count(&plan, |r| r.section == Section::Picture), 36);
         // The options that take effect at the next start are rows, as in F10.
         for key in [
             "hdr",
@@ -284,7 +284,7 @@ mod tests {
             .filter(|r| r.widget == Widget::Stepper)
             .map(Row::entries)
             .sum();
-        assert_eq!(3 + 2 * plan.rows.len() + entries, 483);
+        assert_eq!(3 + 2 * plan.rows.len() + entries, 503);
     }
 
     #[test]
@@ -296,7 +296,7 @@ mod tests {
             .filter(|r| r.widget == Widget::Toggle)
             .map(|r| r.def.key)
             .collect();
-        assert_eq!(toggles.len(), 22);
+        assert_eq!(toggles.len(), 23);
         for key in [
             "ray_reconstruction",
             "first_person",
@@ -334,7 +334,7 @@ mod tests {
         ] {
             assert!(sliders.contains(&key), "{key}");
         }
-        assert_eq!(sliders.len(), 38, "{sliders:?}");
+        assert_eq!(sliders.len(), 42, "{sliders:?}");
         let widget = |key: &str| plan.rows.iter().find(|r| r.def.key == key).unwrap().widget;
         assert_eq!(
             widget("draw_scale"),
@@ -397,7 +397,7 @@ mod tests {
                 step: 25.0
             }
         );
-        assert_eq!(count(&plan, |r| r.widget == Widget::Stepper), 111 - 22 - 38);
+        assert_eq!(count(&plan, |r| r.widget == Widget::Stepper), 117 - 23 - 42);
         // Not switches although two-valued: their words are not off and on.
         assert_eq!(widget("display_mode"), Widget::Stepper);
         // Words, fractions as text, or fewer than four: steppers.
