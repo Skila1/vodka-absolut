@@ -4,7 +4,7 @@
 //!
 //! - `auto`: NVIDIA's advice for DLSS (Programming Guide 3.5, `DlssMipLevelBias
 //!   = NativeBias + log2(render width / display width) - 1.0`): the title's
-//!   bias plus `log2(ratio) - 1`, only while an upscaler (DLSS/FSR) is active
+//!   bias plus `log2(ratio) - 1`, only while an upscaler (DLSS/FSR/XeSS) is active
 //!   (else nothing). At 720 to 1080, 1440, 2160: -1.585, -2.0, -2.585.
 //! - `auto-soft`: `log2(ratio)` only (the guide's bound when `auto` flickers;
 //!   Intel's XeSS / AMD FSR formula): -0.585, -1.0, -1.585.
@@ -18,15 +18,22 @@
 //! `min_lod >= max_lod`), and point samplers (point minification and
 //! magnification, not anisotropic).
 //!
-//! Timing: `auto` and `auto-soft` read the active render/display ratio at the
-//! moment `host::make` builds the sampler (`dlss::resetting` / `dlss::dispatch`
-//! populate the ratio). Samplers created before the first upscaler reset or
-//! dispatch receive offset `0.0` until recreated; static samplers in root
-//! signatures are not touched. One INFO line logs the mode; once, after 30 s
-//! or 256 samplers, a second logs the histogram of incoming title biases and
-//! changed/kept counts, after which the enabled path is lock-free.
+//! Timing: `auto` and `auto-soft` read the render/display ratio at the
+//! moment `host::make` builds the sampler: the one `dlss::resetting` /
+//! `dlss::dispatch` set (before either ran, as for the samplers the title
+//! makes at its start, `dlss` sets the selected DLSS scale). Host sampler slots are
+//! made once per record and kept, so whenever that offset moves by
+//! [`REMAKE_STEP`] or more the samplers' [`generation`] is bumped, and a
+//! slot made under an older one is made again at its next use
+//! (`descriptor::host`). Static samplers in root signatures are not
+//! touched. One INFO line logs the mode, one each new generation (the first
+//! 16); once, after 30 s or 256 samplers, another logs the histogram of
+//! incoming title biases and changed/kept counts, after which the enabled
+//! path is lock-free.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU32, Ordering::Acquire, Ordering::Relaxed, Ordering::Release,
+};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -40,6 +47,11 @@ const SUMMARY_SAMPLERS: u64 = 256;
 const SUMMARY_AFTER: Duration = Duration::from_secs(30);
 /// The most an offset can be (the D3D12 range's size).
 const MAX_OFFSET: f32 = 16.0;
+/// How far the `auto` / `auto-soft` offset moves before the samplers made
+/// are made again ([`generation`]): a sixteenth of a level, under the least
+/// step between two upscaler modes (0.2, Ultra Quality to Quality) and over
+/// the render width's rounding to the title's grid (under 0.02).
+const REMAKE_STEP: f32 = 1.0 / 16.0;
 
 /// The scene's width over the display's width while DLSS/FSR is active, as f32
 /// bits (`0`: upscaler off or unknown). Updated by `crate::dlss` via [`set_scale`].
@@ -47,6 +59,14 @@ static RENDER_RATIO: AtomicU32 = AtomicU32::new(0);
 /// Set once the one-time histogram summary has been logged so steady-state
 /// sampler creation never touches the stats mutex.
 static SUMMARISED: AtomicBool = AtomicBool::new(false);
+/// The samplers' generation ([`generation`]): bumped when the `auto` /
+/// `auto-soft` offset [`moved`] from the one [`GENERATION_OFFSET`] holds.
+static GENERATION: AtomicU32 = AtomicU32::new(0);
+/// The offset (f32 bits) the current generation stands for; [`UNNOTED`]
+/// until the first is noted ([`note`]).
+static GENERATION_OFFSET: AtomicU32 = AtomicU32::new(UNNOTED);
+/// No offset noted: the bits of a NaN, which no offset is.
+const UNNOTED: u32 = u32::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Mode {
@@ -83,11 +103,65 @@ fn mode() -> Mode {
 pub(crate) fn set_scale(ratio: Option<f32>) {
     let bits = ratio.filter(|r| r.is_finite() && *r > 0.0).map_or(0, f32::to_bits);
     RENDER_RATIO.store(bits, Relaxed);
+    let mode = mode();
+    if matches!(mode, Mode::Auto | Mode::AutoSoft) {
+        let ratio = render_ratio();
+        note(offset(mode, ratio), ratio);
+    }
 }
 
-fn render_ratio() -> Option<f32> {
+/// The ratio [`set_scale`] was last given (`None`: none, or the upscaler off).
+fn set_ratio() -> Option<f32> {
     let bits = RENDER_RATIO.load(Relaxed);
     (bits != 0).then(|| f32::from_bits(bits))
+}
+
+/// The ratio `auto` and `auto-soft` go by: [`set_ratio`]. `crate::dlss`
+/// sets the selected DLSS scale before the first frame reset (samplers made
+/// at startup), the choice taken at each reset, and the measured ratio once
+/// the title sizes its targets.
+fn render_ratio() -> Option<f32> {
+    set_ratio()
+}
+
+/// The samplers' generation: a host sampler slot made under an older one is
+/// made again at its next use (`descriptor::host`). It changes only with
+/// `auto` or `auto-soft`, as their offset moves ([`note`]).
+pub(crate) fn generation() -> u32 {
+    GENERATION.load(Acquire)
+}
+
+/// Whether the offset `now` lies far enough from the one the generation
+/// stands for, `was`, for the samplers made to be made again.
+fn moved(was: f32, now: f32) -> bool {
+    (now - was).abs() >= REMAKE_STEP
+}
+
+/// Notes the offset `auto` / `auto-soft` gives now (for the render/display
+/// `ratio`), from [`set_scale`] and from each sampler made: one that
+/// [`moved`] from the generation's starts a new generation. (The first noted
+/// only sets it: no sampler was made under another before.)
+fn note(now: f32, ratio: Option<f32>) {
+    let was = GENERATION_OFFSET.load(Relaxed);
+    let noted = (was != UNNOTED).then(|| f32::from_bits(was));
+    if noted.is_some_and(|was| !moved(was, now)) {
+        return;
+    }
+    // A thread that noted meanwhile moved it itself.
+    let swapped = GENERATION_OFFSET.compare_exchange(was, now.to_bits(), Relaxed, Relaxed);
+    if swapped.is_err() || noted.is_none() {
+        return;
+    }
+    let generation = GENERATION.fetch_add(1, Release).wrapping_add(1);
+    let ratio = ratio.map_or("n/a, upscaler off".to_string(), |r| format!("{r:.3}"));
+    let said = format!(
+        "LARP_MIP_BIAS: offset now {now:+.3} (render/display {ratio}); samplers made before are made again"
+    );
+    if generation <= 16 {
+        tracing::info!(generation, "{said}");
+    } else {
+        tracing::debug!(generation, "{said}");
+    }
 }
 
 fn describe(mode: Mode) -> String {
@@ -218,7 +292,11 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
         return desc;
     }
     let ratio = render_ratio();
-    let (out, verdict) = apply(desc, offset(mode, ratio));
+    let offset = offset(mode, ratio);
+    if matches!(mode, Mode::Auto | Mode::AutoSoft) {
+        note(offset, ratio);
+    }
+    let (out, verdict) = apply(desc, offset);
     if SUMMARISED.load(Relaxed) {
         return out;
     }
@@ -229,7 +307,7 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
         tracing::info!(
             "LARP_MIP_BIAS: {}; offset now {:+.3} (render/display {})",
             describe(mode),
-            offset(mode, ratio),
+            offset,
             ratio.map_or("n/a, upscaler off".to_string(), |r| format!("{r:.3}"))
         );
     }
@@ -366,16 +444,66 @@ mod tests {
     #[test]
     fn set_scale_updates_and_clears_render_ratio() {
         set_scale(Some(0.6667));
-        assert_eq!(render_ratio(), Some(0.6667));
+        assert_eq!(set_ratio(), Some(0.6667));
         set_scale(Some(0.0));
-        assert_eq!(render_ratio(), None);
+        assert_eq!(set_ratio(), None);
         set_scale(Some(-0.5));
-        assert_eq!(render_ratio(), None);
+        assert_eq!(set_ratio(), None);
         set_scale(Some(f32::NAN));
-        assert_eq!(render_ratio(), None);
+        assert_eq!(set_ratio(), None);
         set_scale(Some(0.5));
-        assert_eq!(render_ratio(), Some(0.5));
+        assert_eq!(set_ratio(), Some(0.5));
         set_scale(None);
-        assert_eq!(render_ratio(), None);
+        assert_eq!(set_ratio(), None);
+    }
+
+    /// The modes' render widths rounded to the title's grid stay within a
+    /// generation of their scale; any two modes are a generation apart.
+    #[test]
+    fn only_a_mode_change_moves_the_offset() {
+        let modes = [1.0, 0.77, 2.0 / 3.0, 0.58, 0.5, 1.0 / 3.0];
+        for mode in [Mode::Auto, Mode::AutoSoft] {
+            for output in [1280, 1920, 2560, 3440, 3840] {
+                for scale in modes {
+                    let lines = (f64::from(output) * scale / 16.0 + 0.5).floor() as i32;
+                    let width = lines.min(output / 16).max(1) * 16;
+                    let selected = offset(mode, Some(scale as f32));
+                    let sized = offset(mode, Some(width as f32 / output as f32));
+                    assert!(!moved(selected, sized), "{output} at {scale}: {selected} -> {sized}");
+                }
+            }
+            let at = |scale: f64| offset(mode, Some(scale as f32));
+            for (i, &a) in modes.iter().enumerate() {
+                for &b in &modes[i + 1..] {
+                    assert!(moved(at(a), at(b)), "{a} -> {b}");
+                }
+                // The upscaler turned on or off (but for native, which
+                // `auto-soft` does not bias).
+                assert!(moved(offset(mode, None), at(a)) || mode == Mode::AutoSoft && a == 1.0);
+            }
+        }
+        // At Quality, the reported case: about -1.585.
+        assert!((offset(Mode::Auto, Some(2.0 / 3.0)) + 1.585).abs() < 1e-3);
+    }
+
+    /// The first offset noted sets the generation's; only one that moved
+    /// from it starts a new one.
+    #[test]
+    fn a_moved_offset_starts_a_new_generation() {
+        if mode() != Mode::Off {
+            return; // the environment sets it: other tests' set_scale notes too
+        }
+        let start = generation();
+        note(-1.585, Some(2.0 / 3.0));
+        assert_eq!(generation(), start);
+        note(-1.580, Some(0.66875));
+        assert_eq!(generation(), start);
+        note(-1.377, Some(0.77));
+        assert_eq!(generation(), start + 1);
+        note(-1.40, Some(0.758));
+        assert_eq!(generation(), start + 1);
+        note(0.0, None);
+        assert_eq!(generation(), start + 2);
+        assert_eq!(f32::from_bits(GENERATION_OFFSET.load(Relaxed)), 0.0);
     }
 }

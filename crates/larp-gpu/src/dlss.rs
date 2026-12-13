@@ -331,7 +331,6 @@ pub fn resetting() {
     crate::rr::reset_guides(None);
     let asked = asked_for();
     let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
-    crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
         tracing::info!(
@@ -340,6 +339,7 @@ pub fn resetting() {
             "upscaler: the settings' choice taken at the title's frame reset"
         );
     }
+    crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
 }
 
 /// DLSS or FSR answers in place of the title's own upscaler (for the

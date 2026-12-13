@@ -47,6 +47,11 @@ pub(crate) struct HostHeap {
     mirror: Option<Box<crate::renderopt::Mirror>>,
     /// Sampler keys published only after the corresponding host slot is made.
     sampler_made: Box<[std::sync::atomic::AtomicU64]>,
+    /// The `crate::mip_bias` generation each published sampler was made
+    /// under (stored before its key in `sampler_made`): one made under an
+    /// older generation is made again at its next use
+    /// ([`HostHeap::sampler_stale`]).
+    sampler_bias: Box<[std::sync::atomic::AtomicU32]>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -512,6 +517,9 @@ impl HostHeap {
             }).flatten(),
             sampler_made: (0..if sampler { count } else { 0 })
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            sampler_bias: (0..if sampler { count } else { 0 })
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
             kept: (0..kept_len).map(|_| Mutex::new(None)).collect(),
             // (A view heap's first dynamic slot is the heap view's for good:
@@ -1960,6 +1968,12 @@ impl HostHeap {
             }
             return None;
         }
+        // A sampler made under an older `LARP_MIP_BIAS` offset is made again
+        // from its record, as if the title had written it anew. (Read before
+        // the making, which reads the offset: a generation that begins
+        // meanwhile finds the slot made under the older one.)
+        let bias_generation = if self.sampler { crate::mip_bias::generation() } else { 0 };
+        let again = again || (self.sampler && self.sampler_stale(index, bias_generation));
         // Original VODKA lock-free fast path for already-published draw slots:
         // avoids serializing all translator threads on `self.made` mutex when
         // the slot is unchanged (`for_draw && !again`).
@@ -2287,6 +2301,9 @@ impl HostHeap {
             if let Some(slot) = sampler_slot
                 && matches!(view, View::Sampler(_) | View::ConsoleSampler(_))
             {
+                if let Some(made_under) = self.sampler_bias.get(index as usize) {
+                    made_under.store(bias_generation, std::sync::atomic::Ordering::Relaxed);
+                }
                 slot.store(published_key, std::sync::atomic::Ordering::Release);
             }
             // The descriptor, its hold and both fast paths are now published.
@@ -2300,13 +2317,31 @@ impl HostHeap {
         Some(view)
     }
 
-    /// Skips the heap's making lock when the sampler already shows this record.
+    /// Whether sampler slot `index` shows a published sampler made under a
+    /// `crate::mip_bias` generation other than `generation` (`LARP_MIP_BIAS`
+    /// `auto` / `auto-soft`: the upscaler's render size changed since).
+    /// Always false in a view heap.
+    fn sampler_stale(&self, index: u32, generation: u32) -> bool {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        let i = index as usize;
+        self.sampler_made.get(i).is_some_and(|k| k.load(Acquire) != 0)
+            && self.sampler_bias.get(i).is_some_and(|g| g.load(Relaxed) != generation)
+    }
+
+    /// Skips the heap's making lock when the sampler already shows this record
+    /// (made under the current `crate::mip_bias` generation).
     #[cfg(not(feature = "diagnostics"))]
     pub(crate) fn mirror_sampler_fast(&self, index: u32, handle: u64) {
         if let Some(slot) = self.sampler_made.get(index as usize) {
             let [tag, i, generation] = super::read_record::<3>(handle);
             let key = u64::from(generation) << 32 | u64::from(i);
-            if tag == VIEW_TAG && key != 0 && slot.load(std::sync::atomic::Ordering::Acquire) == key {
+            if tag == VIEW_TAG
+                && key != 0
+                && slot.load(std::sync::atomic::Ordering::Acquire) == key
+                && self.sampler_bias.get(index as usize).is_none_or(|g| {
+                    g.load(std::sync::atomic::Ordering::Relaxed) == crate::mip_bias::generation()
+                })
+            {
                 return;
             }
         }
