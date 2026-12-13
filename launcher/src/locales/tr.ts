@@ -907,6 +907,8 @@ export default {
   "To reduce GPU memory pressure: {0}.": "GPU belleği kullanımını azaltmak için {0}.",
   "Toggle built-in MFG-Unlocker": "Dahili MFG-Unlocker'ı aç/kapat",
   "Toggles vehicle headlights without ducking (H by default).": "Eğilmeden aracın farlarını açıp kapatır (varsayılan: H).",
+  "Touchpad Map Speed": "Haritada dokunmatik yüzey hızı",
+  "How fast your fingers move and zoom the map, from 25 to 300%. Leave blank for the default, 100%.": "Parmaklarınızın haritayı kaydırma ve yakınlaştırma hızı, %25 ile %300 arası. Varsayılan değer olan %100 için boş bırakın.",
   "Traffic density": "Trafik yoğunluğu",
   "Transfer queues": "Aktarım kuyrukları",
   "Translate and cache the game's shaders ahead of play": "Oynamadan önce oyunun shader dosyalarını dönüştürüp önbelleğe al",

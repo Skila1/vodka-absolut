@@ -907,6 +907,8 @@ export default {
   "To reduce GPU memory pressure: {0}.": "So entlastest du den Grafikspeicher: {0}.",
   "Toggle built-in MFG-Unlocker": "Integrierten MFG-Unlocker ein- oder ausschalten",
   "Toggles vehicle headlights without ducking (H by default).": "Schaltet die Scheinwerfer ein oder aus, ohne dass du dich duckst (Standard: H).",
+  "Touchpad Map Speed": "Touchpad-Geschwindigkeit auf der Karte",
+  "How fast your fingers move and zoom the map, from 25 to 300%. Leave blank for the default, 100%.": "Wie schnell deine Finger die Karte bewegen und zoomen, von 25 bis 300 %. Leer lassen für den Standardwert, 100 %.",
   "Traffic density": "Verkehrsdichte",
   "Transfer queues": "Transferwarteschlangen",
   "Translate and cache the game's shaders ahead of play": "Shader vor dem Spielen übersetzen und im Cache speichern",

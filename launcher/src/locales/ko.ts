@@ -1102,6 +1102,8 @@ export default {
   "To reduce GPU memory pressure: {0}.": "GPU 메모리 부담을 줄이려면: {0}.",
   "Toggle built-in MFG-Unlocker": "내장 MFG-Unlocker 전환",
   "Toggles vehicle headlights without ducking (H by default).": "몸을 숙이지 않고 차량 전조등을 켜고 끕니다 (기본값 H).",
+  "Touchpad Map Speed": "터치패드 지도 속도",
+  "How fast your fingers move and zoom the map, from 25 to 300%. Leave blank for the default, 100%.": "손가락으로 지도를 움직이고 확대·축소하는 속도로, 25~300%입니다. 비워 두면 기본값 100%를 사용합니다.",
   "Traffic density": "교통 밀도",
   "Transfer queues": "전송 대기열",
   "Transformer / CNN render preset for DLSS. Layer defaults to Preset K.": "DLSS용 Transformer / CNN 렌더 프리셋입니다. 레이어 기본값은 프리셋 K입니다.",

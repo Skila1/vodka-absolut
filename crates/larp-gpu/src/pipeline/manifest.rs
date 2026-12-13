@@ -133,6 +133,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DS_HAPTICS",
     "LARP_DS_LIGHTBAR",
     "LARP_DS_TOUCHPAD",
+    "LARP_DS_TOUCHPAD_MAP_SPEED",
     "LARP_DS_SDL",
     "LARP_XBOX_TRIGGERS",
     // Store entitlements, the DirectStorage cap and queue/thread layout.

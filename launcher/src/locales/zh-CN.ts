@@ -1089,6 +1089,8 @@ export default {
   "To reduce GPU memory pressure: {0}.": "可尝试降低显存占用：{0}。",
   "Toggle built-in MFG-Unlocker": "开关内置 MFG-Unlocker",
   "Toggles vehicle headlights without ducking (H by default).": "切换载具前灯，不触发低头闪避（默认 H）。",
+  "Touchpad Map Speed": "触摸板地图速度",
+  "How fast your fingers move and zoom the map, from 25 to 300%. Leave blank for the default, 100%.": "用手指移动和缩放地图的速度，范围为 25% 至 300%。留空则使用默认值 100%。",
   "Traffic density": "车流密度",
   "Transfer queues": "传输队列",
   "Transformer / CNN render preset for DLSS. Layer defaults to Preset K.": "选择 DLSS 的 Transformer / CNN 渲染预设。兼容层默认为预设 K。",

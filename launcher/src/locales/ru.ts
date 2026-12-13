@@ -1139,6 +1139,8 @@ export default {
   "To reduce GPU memory pressure: {0}.": "Чтобы снизить расход видеопамяти: {0}.",
   "Toggle built-in MFG-Unlocker": "Включить или выключить встроенный MFG-Unlocker",
   "Toggles vehicle headlights without ducking (H by default).": "Переключает фары машины без пригибания (по умолчанию H).",
+  "Touchpad Map Speed": "Скорость тачпада на карте",
+  "How fast your fingers move and zoom the map, from 25 to 300%. Leave blank for the default, 100%.": "Как быстро пальцы двигают и масштабируют карту: от 25 до 300%. Оставьте поле пустым для значения по умолчанию (100%).",
   "Traffic density": "Плотность транспорта",
   "Transfer queues": "Очереди передачи данных",
   "Transformer / CNN render preset for DLSS. Layer defaults to Preset K.": "Профиль рендеринга DLSS на основе трансформера или свёрточной сети. По умолчанию используется профиль K.",

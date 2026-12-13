@@ -1125,6 +1125,8 @@ export default {
   "To reduce GPU memory pressure: {0}.": "Pour réduire l’utilisation de mémoire vidéo, {0}.",
   "Toggle built-in MFG-Unlocker": "Activer/désactiver le MFG-Unlocker intégré",
   "Toggles vehicle headlights without ducking (H by default).": "Allume/éteint les phares du véhicule sans se baisser (H par défaut).",
+  "Touchpad Map Speed": "Vitesse de la carte au pavé tactile",
+  "How fast your fingers move and zoom the map, from 25 to 300%. Leave blank for the default, 100%.": "Vitesse à laquelle vos doigts déplacent la carte et changent le zoom, de 25 à 300 %. Laissez vide pour la valeur par défaut, 100 %.",
   "Traffic density": "Densité du trafic",
   "Transfer queues": "Files d’attente de transfert",
   "Transformer / CNN render preset for DLSS. Layer defaults to Preset K.": "Préréglage de rendu Transformer / CNN pour DLSS. La couche utilise le préréglage K par défaut.",

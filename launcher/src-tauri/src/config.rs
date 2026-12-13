@@ -109,6 +109,8 @@ pub struct LaunchOptions {
     pub ds_input: PlayStationInput,
     pub ds_triggers: bool,
     pub ds_trigger_strength: String,
+    /// The touchpad's speed on the map, in percent (`LARP_DS_TOUCHPAD_MAP_SPEED` / 100).
+    pub ds_touchpad_map_speed: Option<u32>,
     pub ds_lightbar: String,
     pub ds_haptics: bool,
     pub xbox_triggers: String,
@@ -149,6 +151,7 @@ impl Default for LaunchOptions {
             ds_input: PlayStationInput::Auto,
             ds_triggers: true,
             ds_trigger_strength: "strong".into(),
+            ds_touchpad_map_speed: None,
             ds_lightbar: "dynamic".into(),
             ds_haptics: true,
             xbox_triggers: "off".into(),
@@ -440,6 +443,12 @@ impl Config {
         ensure!(
             (5..=8).contains(&options.subrender_workers),
             "Subrender workers must be between 5 and 8"
+        );
+        ensure!(
+            options
+                .ds_touchpad_map_speed
+                .is_none_or(|percent| (25..=300).contains(&percent)),
+            "Touchpad Map Speed must be between 25 and 300 %"
         );
         for (label, value) in [
             ("Stream budget", options.stream_budget),
@@ -762,6 +771,20 @@ mod tests {
         };
         assert!(migrate_core_exe(&mut paths, None));
         assert_eq!(paths.larp_exe, vodka);
+    }
+
+    #[test]
+    fn touchpad_map_speed_is_unset_in_old_configs_and_keeps_its_range() {
+        let mut config: Config = serde_json::from_str(r#"{"launch": {"dsTriggers": true}}"#).unwrap();
+        assert_eq!(config.launch.ds_touchpad_map_speed, None);
+        for (speed, fits) in [(24, false), (25, true), (100, true), (300, true), (301, false)] {
+            config.launch.ds_touchpad_map_speed = Some(speed);
+            assert_eq!(config.validate().is_ok(), fits, "{speed}");
+        }
+        // The name types.ts uses.
+        config.launch.ds_touchpad_map_speed = Some(150);
+        let saved = serde_json::to_value(&config.launch).unwrap();
+        assert_eq!(saved["dsTouchpadMapSpeed"], 150);
     }
 
     #[test]

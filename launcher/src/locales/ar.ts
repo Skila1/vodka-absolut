@@ -907,6 +907,8 @@ export default {
   "To reduce GPU memory pressure: {0}.": "لتقليل استهلاك ذاكرة بطاقة الرسومات: {0}.",
   "Toggle built-in MFG-Unlocker": "تفعيل أداة MFG-Unlocker المدمجة أو تعطيلها",
   "Toggles vehicle headlights without ducking (H by default).": "يشغّل المصابيح الأمامية للمركبة أو يطفئها دون انحناء (H افتراضيًا).",
+  "Touchpad Map Speed": "سرعة الخريطة بلوحة اللمس",
+  "How fast your fingers move and zoom the map, from 25 to 300%. Leave blank for the default, 100%.": "سرعة تحريك الخريطة وتغيير تكبيرها بأصابعك، من 25 إلى 300%. اتركه فارغًا لاستخدام القيمة الافتراضية، 100%.",
   "Traffic density": "كثافة حركة المرور",
   "Transfer queues": "قوائم انتظار نقل البيانات",
   "Translate and cache the game's shaders ahead of play": "تحويل مظللات اللعبة وتخزينها مؤقتًا قبل اللعب",

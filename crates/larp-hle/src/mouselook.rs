@@ -19,7 +19,8 @@
 //! On the title's menus and map the cursor shows and points (Darner's map
 //! and fwui hooks, below; the input side is `gameinput::menumouse`): the
 //! menu item under it is selected, and the map's cursor follows it, a drag
-//! pans the map and the wheel zooms about it. Not ported: the vehicle
+//! pans the map and the wheel zooms about it. A PlayStation pad's touchpad
+//! pans and zooms it the same way. Not ported: the vehicle
 //! camera's auto-centre.
 
 use std::cell::RefCell;
@@ -1049,6 +1050,7 @@ static MAP_ZOOM_HOOKED: AtomicBool = AtomicBool::new(false);
 static MAP_HELPERS_OK: AtomicBool = AtomicBool::new(false);
 static MAP_RAYCAST_OK: AtomicBool = AtomicBool::new(false);
 static LOGGED_MAP: AtomicBool = AtomicBool::new(false);
+static LOGGED_TOUCH: AtomicBool = AtomicBool::new(false);
 /// The menus' and the map's mouse is on (`MenuMouse`, its hooks tried).
 static MENUS_ON: AtomicBool = AtomicBool::new(false);
 
@@ -1177,6 +1179,7 @@ fn forget_map() {
     LIVE_MAP_CAM.store(0, Ordering::Release);
     LAST_MAP_UPDATE_US.store(0, Ordering::Release);
     mm::set_map_cursor_active(false);
+    mm::clear_touch_map();
 }
 
 unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
@@ -1354,7 +1357,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
     let cam = rax;
     // SAFETY: pointers checked before the map's state is read.
     if base == 0 || !ptr_ok(cam) || cam & 0x0f != 0 || !unsafe { map_active_at(base, handler, cam, true) } {
-        let _ = (mm::take_drag(), mm::take_zoom_wheel());
+        mm::clear_map_inputs();
         return;
     }
     LIVE_MAP_CAM.store(cam as usize, Ordering::Release);
@@ -1363,16 +1366,24 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
         tracing::info!("menu mouse: the map is open, its cursor follows the mouse");
     }
     if ui_mode() != UiMode::Map {
-        let _ = (mm::take_drag(), mm::take_zoom_wheel());
+        mm::clear_map_inputs();
         return;
     }
-    // Opening: what is queued waits.
+    // The title moves the camera itself (re-centring, the view's tilt, an
+    // interior): the mouse's queue waits; the touchpad's is dropped, as the
+    // title drops its own pad's (`0x14232374d`), or a swipe made meanwhile
+    // would land as one jump.
     // SAFETY: a live camera.
     if unsafe { ((cam + 0x450) as *const u32).read_unaligned() } != 0 {
+        mm::clear_touch_map();
         return;
     }
-    let drag = mm::take_drag();
-    let wheel = mm::take_zoom_wheel();
+    let (touch_drag, touch_zoom) = mm::take_touch_map();
+    if (touch_drag.is_some() || touch_zoom != 0) && !LOGGED_TOUCH.swap(true, Ordering::Relaxed) {
+        tracing::info!("menu mouse: the touchpad pans and zooms the map");
+    }
+    let drag = mm::take_drag().or(touch_drag);
+    let wheel = mm::take_zoom_wheel().saturating_add(touch_zoom);
     let follow = mm::map_cursor_active();
     if !follow && drag.is_none() && wheel == 0 {
         return;
@@ -1427,7 +1438,8 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                 } else {
                     let factor = 1.24_f32.powf((wheel as f32 / 120.0).clamp(-12.0, 12.0));
                     if factor.is_finite() && factor > 0.0 {
-                        let [x, y] = mm::cursor_norm();
+                        // The mouse's cursor, or the pad's reticle in the middle.
+                        let [x, y] = if follow { mm::cursor_norm() } else { [0.5; 2] };
                         let pivot = Vec4([x, y, 0.0, 0.0]);
                         let zoom: unsafe extern "C" fn(u64, f32, *const [f32; 4]) -> u8 =
                             std::mem::transmute(base + MAP_ZOOM_STEP_PIVOT);

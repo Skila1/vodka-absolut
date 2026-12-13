@@ -40,8 +40,10 @@ const MAP_PAN_SCALE: f32 = 1.0;
 const PINCH_DEADZONE: f32 = 0.025;
 /// `WM_MOUSEWHEEL` units (120 = 1 notch) per full touchpad width of pinch change.
 const PINCH_WHEEL_SCALE: f32 = 1100.0;
-/// Minimum accumulated wheel delta before dispatching a zoom step.
-const PINCH_WHEEL_MIN_STEP: i32 = 15;
+/// Minimum accumulated wheel delta before dispatching a zoom step (under 1%
+/// of zoom, so a slow pinch moves the map in most frames; resting fingers
+/// make less than that).
+const PINCH_WHEEL_MIN_STEP: i32 = 4;
 
 /// Gameplay swipe thresholds tuned to reject accidental thumb brushes near sticks.
 const SWIPE_MIN_X: f32 = 0.28;

@@ -64,6 +64,7 @@ export interface LaunchOptions {
   dsInput: 'auto' | 'native' | 'sdl'
   dsTriggers: boolean
   dsTriggerStrength: string
+  dsTouchpadMapSpeed: number | null
   dsLightbar: string
   dsHaptics: boolean
   xboxTriggers: string

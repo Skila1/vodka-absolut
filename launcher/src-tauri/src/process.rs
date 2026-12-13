@@ -325,6 +325,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DS_TRIGGERS",
     "LARP_DS_HAPTICS",
     "LARP_DS_TRIGGER_STRENGTH",
+    "LARP_DS_TOUCHPAD_MAP_SPEED",
     "LARP_DS_LIGHTBAR",
     "LARP_XBOX_TRIGGERS",
     "LARP_MIP_BIAS",
@@ -598,6 +599,13 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if matches!(launch.ds_trigger_strength.as_str(), "strong" | "medium" | "weak" | "off") {
         child.env("LARP_DS_TRIGGER_STRENGTH", &launch.ds_trigger_strength);
+    }
+    if let Some(percent) = launch.ds_touchpad_map_speed {
+        // 150 -> "1.50"
+        child.env(
+            "LARP_DS_TOUCHPAD_MAP_SPEED",
+            format!("{}.{:02}", percent / 100, percent % 100),
+        );
     }
     if launch.ds_lightbar != "dynamic" && !launch.ds_lightbar.is_empty() {
         child.env("LARP_DS_LIGHTBAR", &launch.ds_lightbar);
@@ -2258,6 +2266,7 @@ mod tests {
         launch.ds_triggers = false;
         launch.ds_haptics = false;
         launch.ds_trigger_strength = "weak".into();
+        launch.ds_touchpad_map_speed = Some(105);
         launch.ds_lightbar = "off".into();
         launch.xbox_triggers = "strong".into();
         launch.mip_bias = Some(-0.5);
@@ -2265,6 +2274,8 @@ mod tests {
         launch.dstorage_cache_gb = Some(4);
         launch.gpu_crash_diagnostics = true;
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        let speed = child.get_envs().find(|(key, _)| *key == "LARP_DS_TOUCHPAD_MAP_SPEED");
+        assert_eq!(speed.and_then(|(_, value)| value), Some("1.05".as_ref()));
         let set: Vec<String> = child
             .get_envs()
             .filter(|(_, value)| value.is_some())
