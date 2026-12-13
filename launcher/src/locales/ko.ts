@@ -1280,5 +1280,10 @@ export default {
   "{0}/{1} Verified": "{0}/{1} 검증됨",
   "{0}/{1} runtimes verified": "런타임 {0}/{1} 검증됨",
   "−1 Level": "−1단계",
-  "−2 Levels": "−2단계"
+  "−2 Levels": "−2단계",
+  "Not needed on this GPU": "이 GPU에서는 필요 없음",
+  "Not needed on this GPU. Native DLSS Multi Frame Generation is already supported.": "이 GPU에서는 필요하지 않습니다. 네이티브 DLSS 다중 프레임 생성이 이미 지원됩니다.",
+  "NVIDIA Streamline Required": "NVIDIA Streamline 필요",
+  "Install NVIDIA Streamline for native DLSS Frame Generation.": "네이티브 DLSS 프레임 생성을 위해 NVIDIA Streamline을 설치하세요.",
+  "Install Streamline": "Streamline 설치",
 } satisfies Record<string, string>
