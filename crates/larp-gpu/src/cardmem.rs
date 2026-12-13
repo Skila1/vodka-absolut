@@ -559,8 +559,8 @@ fn placement_room() -> u64 {
 
 /// Whether the host copies of the title's alias pool share memory as the
 /// title's resources share pages (`crate::poolheap`): on a card whose
-/// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
-/// so a card with room keeps a host copy of its own for each resource.
+/// budget is under [`SHARE_POOL_UNDER`]. Sharing saves memory and nothing
+/// else, so a card with room keeps a host copy of its own for each resource.
 /// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
     static ASKED: std::sync::LazyLock<Option<bool>> =
@@ -574,9 +574,25 @@ pub(crate) fn share_pool() -> bool {
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| shares_at(f.budget))),
     })
 }
+
+/// [`share_pool`]'s answer for a card of `budget`.
+fn shares_at(budget: u64) -> bool {
+    budget < SHARE_POOL_UNDER
+}
+
+/// The budget under which the alias pool's host copies share memory
+/// ([`share_pool`]): every card of 12 GB and under. A card of 12 GB has a
+/// budget of 10.4 to 11.1 GiB, past [`SHARE_UNDER`], and no room for a
+/// copy each: the title's texture objects are 3.1 to 3.6 GB at a 3840x2160
+/// output, as either console, and an RTX 5070 held 11.3 to 12.4 GB of a
+/// budget of 10.7 through every run, the kept textures dropped and the far
+/// and middle bands thinned from its first minutes in the world to its end
+/// ([`Pressure`]), with the streamed pool well under its own budget. A card
+/// of 16 GB (a budget of 14.3 to 14.9 GiB) has that room.
+const SHARE_POOL_UNDER: u64 = 12 << 30;
 
 /// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
 /// independent of `LARP_ALIAS_SHARE`: used to pick smaller streamed-texture
@@ -589,10 +605,10 @@ pub(crate) fn tight_budget() -> bool {
     }
 }
 
-/// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
-/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
+/// The budget under which a card is short of room ([`tight_budget`],
+/// [`placement_cap`]): as a Series S, with a host copy for each resource of
+/// the alias pool, the layer held 9.4 to 9.7 GB on the card. (The system's
+/// budget is under the card's size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
 
 // What was given up and what went past the target, since the last line.
@@ -705,6 +721,26 @@ mod tests {
             assert_eq!(placement_cap(budget, true), budget / 10 * 8, "budget {} MB", budget >> 20);
             assert_eq!(placement_cap(budget, false), budget / 10 * 8);
         }
+    }
+
+    #[test]
+    fn a_twelve_gb_card_shares_the_alias_pool() {
+        const MIB: u64 = 1 << 20;
+        // An RTX 5070 at launch and in the world, an RTX 3060 12 GB: with a
+        // copy each at a 3840x2160 output the first ran past its budget.
+        for budget in [11175 * MIB, 10672 * MIB, 11347 * MIB] {
+            assert!(shares_at(budget), "budget {} MB", budget >> 20);
+        }
+        // Smaller cards share as before.
+        for budget in [5226 * MIB, EIGHT_GB_BUDGET, SHARE_UNDER - 1] {
+            assert!(shares_at(budget), "budget {} MB", budget >> 20);
+        }
+        // An RTX 5080 at launch and in the world, and larger cards, keep a copy each.
+        for budget in [15209 * MIB, 14732 * MIB, 22 * GIB, 24 * GIB] {
+            assert!(!shares_at(budget), "budget {} MB", budget >> 20);
+        }
+        // Only the sharing moved: what a card under `SHARE_UNDER` leaves the upscaler did not.
+        assert_eq!(placement_cap(11175 * MIB, true), placement_cap(11175 * MIB, false));
     }
 
     #[test]
