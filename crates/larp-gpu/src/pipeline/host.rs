@@ -158,20 +158,40 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
             .BlendEnable
             .as_bool()
     };
-    if !(0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
-        return *blend;
-    }
     let mut host = *blend;
-    if !per_target {
-        host.IndependentBlendEnable = true.into();
-        host.RenderTarget = [blend.RenderTarget[0]; 8];
-    }
-    for i in 0..count {
-        if integer_format(targets.RTFormats[i]) {
-            host.RenderTarget[i].BlendEnable = false.into();
+    if (0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
+        if !per_target {
+            host.IndependentBlendEnable = true.into();
+            host.RenderTarget = [blend.RenderTarget[0]; 8];
+        }
+        for i in 0..count {
+            if integer_format(targets.RTFormats[i]) {
+                host.RenderTarget[i].BlendEnable = false.into();
+            }
+        }
+    } else if count == 1 && per_target && dual_source(&host.RenderTarget[0]) {
+        // Both pixel outputs feed RT0. With independent blending on, D3D12
+        // can reject the PSO if even an unused target still enables blending.
+        for target in &mut host.RenderTarget[1..] {
+            target.BlendEnable = false.into();
         }
     }
     host
+}
+
+fn dual_source(t: &D3D12_RENDER_TARGET_BLEND_DESC) -> bool {
+    t.BlendEnable.as_bool()
+        && [t.SrcBlend, t.DestBlend, t.SrcBlendAlpha, t.DestBlendAlpha]
+            .into_iter()
+            .any(|factor| {
+                matches!(
+                    factor,
+                    D3D12_BLEND_SRC1_COLOR
+                        | D3D12_BLEND_INV_SRC1_COLOR
+                        | D3D12_BLEND_SRC1_ALPHA
+                        | D3D12_BLEND_INV_SRC1_ALPHA
+                )
+            })
 }
 
 impl GraphicsState {
@@ -1993,6 +2013,64 @@ mod tests {
         assert_eq!(trace.measure(|| {}).0, "repeat");
         let recreated = BindTrace::with_threshold("same".into(), 1).unwrap();
         assert_eq!(recreated.measure(|| {}).0, "first");
+    }
+
+    #[test]
+    fn dual_source_blending_disables_unused_independent_targets() {
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.blend.IndependentBlendEnable = true.into();
+        for target in &mut g.blend.RenderTarget {
+            target.BlendEnable = true.into();
+        }
+        // Ordinary blending is unchanged, including unused slots.
+        assert_eq!(host_blend(&g.blend, &g.targets), g.blend);
+        for (field, factor) in [
+            (0, D3D12_BLEND_SRC1_COLOR),
+            (1, D3D12_BLEND_INV_SRC1_COLOR),
+            (2, D3D12_BLEND_SRC1_ALPHA),
+            (3, D3D12_BLEND_INV_SRC1_ALPHA),
+        ] {
+            let mut blend = g.blend;
+            let t = &mut blend.RenderTarget[0];
+            match field {
+                0 => t.SrcBlend = factor,
+                1 => t.DestBlend = factor,
+                2 => t.SrcBlendAlpha = factor,
+                _ => t.DestBlendAlpha = factor,
+            }
+            let mut expected = blend;
+            for target in &mut expected.RenderTarget[1..] {
+                target.BlendEnable = false.into();
+            }
+            assert_eq!(host_blend(&blend, &g.targets), expected);
+        }
+    }
+
+    #[test]
+    fn dual_source_normalization_preserves_other_blend_states() {
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC1_COLOR;
+        g.blend.RenderTarget[1].BlendEnable = true.into();
+        g.blend.IndependentBlendEnable = true.into();
+        // No blending on target zero.
+        assert_eq!(host_blend(&g.blend, &g.targets), g.blend);
+        g.blend.RenderTarget[0].BlendEnable = true.into();
+        g.blend.IndependentBlendEnable = false.into();
+        assert_eq!(host_blend(&g.blend, &g.targets), g.blend);
+        g.blend.IndependentBlendEnable = true.into();
+        g.targets.NumRenderTargets = 2;
+        g.targets.RTFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        assert_eq!(host_blend(&g.blend, &g.targets), g.blend);
+        // The existing integer target rule still takes precedence.
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8_UINT;
+        let mut expected = g.blend;
+        expected.RenderTarget[0].BlendEnable = false.into();
+        assert_eq!(host_blend(&g.blend, &g.targets), expected);
     }
 
     #[test]
