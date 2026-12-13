@@ -929,16 +929,48 @@ fn threads() -> usize {
 }
 
 /// The translators' thread priority, as Windows numbers it: above normal
-/// (1), or normal (0) with `LARP_THIN_PRIORITY=normal`. The storage
-/// workers run level with it (`larp_hle` dstorage `worker_priority`).
+/// (1) or normal (0). Normal is the default on CPUs with 8 or fewer logical
+/// processors (#1007); `LARP_THIN_PRIORITY` overrides it either way (see
+/// [`should_boost_priority`]). The storage workers run level with it
+/// (`larp_hle` dstorage `worker_priority`).
 pub(super) fn priority() -> i32 {
     static PRIORITY: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-    *PRIORITY.get_or_init(|| priority_for(std::env::var("LARP_THIN_PRIORITY").ok().as_deref()))
+    *PRIORITY.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+        priority_for(std::env::var("LARP_THIN_PRIORITY").ok().as_deref(), cpus)
+    })
 }
 
-/// [`priority`] for what `LARP_THIN_PRIORITY` holds.
-fn priority_for(asked: Option<&str>) -> i32 {
-    i32::from(!matches!(asked.map(str::trim), Some("0" | "normal" | "off" | "NORMAL" | "OFF")))
+/// [`priority`] for what `LARP_THIN_PRIORITY` holds on `logical_cpus`.
+fn priority_for(asked: Option<&str>, logical_cpus: usize) -> i32 {
+    i32::from(should_boost_priority(asked, logical_cpus))
+}
+
+/// Whether the thin-list translator threads should run at `ABOVE_NORMAL`
+/// priority. On CPUs with 8 or fewer logical processors (e.g. 8C/8T), boosting
+/// the translator threads starves the title's own simulation and DirectStorage
+/// streaming threads during fast city driving (#1007), so default to `normal`
+/// there while keeping `above_normal` on higher-thread-count CPUs.
+/// `LARP_THIN_PRIORITY` overrides the default in either direction.
+fn should_boost_priority(env_value: Option<&str>, logical_cpus: usize) -> bool {
+    match env_value.map(str::trim) {
+        Some(v)
+            if v.eq_ignore_ascii_case("0")
+                || v.eq_ignore_ascii_case("normal")
+                || v.eq_ignore_ascii_case("off") =>
+        {
+            false
+        }
+        Some(v)
+            if v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("high")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("above_normal") =>
+        {
+            true
+        }
+        _ => logical_cpus > 8,
+    }
 }
 
 fn start() {
@@ -2053,11 +2085,13 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn the_translators_run_above_normal_unless_asked_for_normal() {
-        assert_eq!(priority_for(None), 1);
-        assert_eq!(priority_for(Some("fast")), 1);
+    fn the_translators_run_above_normal_on_many_cpus_unless_asked_for_normal() {
+        assert_eq!(priority_for(None, 16), 1);
+        assert_eq!(priority_for(Some("fast"), 16), 1);
+        assert_eq!(priority_for(None, 8), 0);
+        assert_eq!(priority_for(Some("above_normal"), 8), 1);
         for normal in ["normal", "NORMAL", " normal ", "0", "off", "OFF"] {
-            assert_eq!(priority_for(Some(normal)), 0);
+            assert_eq!(priority_for(Some(normal), 16), 0);
         }
     }
 
@@ -2633,5 +2667,24 @@ mod upload_tests {
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
+    }
+
+    #[test]
+    fn thin_priority_defaults_to_normal_on_8_or_fewer_logical_cpus() {
+        use super::should_boost_priority;
+        assert!(!should_boost_priority(None, 4));
+        assert!(!should_boost_priority(None, 6));
+        assert!(!should_boost_priority(None, 8));
+        assert!(should_boost_priority(None, 12));
+        assert!(should_boost_priority(None, 16));
+        assert!(should_boost_priority(Some(""), 12));
+        assert!(!should_boost_priority(Some(""), 8));
+
+        for off in ["0", "normal", "NORMAL", "off", " off "] {
+            assert!(!should_boost_priority(Some(off), 16), "{off:?} should disable boost");
+        }
+        for on in ["1", "high", "on", "above_normal", " ABOVE_NORMAL "] {
+            assert!(should_boost_priority(Some(on), 8), "{on:?} should force boost");
+        }
     }
 }
