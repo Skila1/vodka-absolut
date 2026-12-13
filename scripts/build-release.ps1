@@ -459,6 +459,24 @@ try {
     $sums = Join-Path $stage 'SHA256SUMS.txt'
     Set-Content -LiteralPath $sums -Value $sumLines -Encoding ascii
 
+    # Sign the checksums when this machine holds the release key. The launcher
+    # refuses unsigned releases once RELEASE_PUBLIC_KEY is compiled in, so a
+    # release machine without the key must not publish silently.
+    if ($env:LARP_RELEASE_SIGNING_KEY) {
+        $node = Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $node) {
+            $node = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        }
+        if (-not $node) {
+            throw 'Signing the release needs Node.js on PATH, or unset LARP_RELEASE_SIGNING_KEY.'
+        }
+        & $node.Source (Join-Path $PSScriptRoot 'sign-release.mjs') $sums
+        if ($LASTEXITCODE -ne 0) { throw 'The release signature failed.' }
+        if (-not (Test-Path -LiteralPath "$sums.sig" -PathType Leaf)) {
+            throw "The release signature for '$sums' was not written."
+        }
+    }
+
     if (Test-Path -LiteralPath $release) { [IO.Directory]::Move($release, $backup) }
     try {
         # A locked old installer must stop a portable-only release before the new
@@ -474,6 +492,9 @@ try {
         Move-Item -LiteralPath $setup -Destination (Join-Path $dist $setupName) -Force
     }
     Move-Item -LiteralPath $sums -Destination (Join-Path $dist 'SHA256SUMS.txt') -Force
+    if (Test-Path -LiteralPath "$sums.sig" -PathType Leaf) {
+        Move-Item -LiteralPath "$sums.sig" -Destination (Join-Path $dist 'SHA256SUMS.txt.sig') -Force
+    }
 } finally {
     $preserveBackup = (Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $release)
     if ($preserveBackup) {

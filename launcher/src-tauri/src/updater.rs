@@ -18,6 +18,7 @@ use crate::{config::Config, process};
 
 mod history;
 mod install;
+mod signature;
 pub use history::previous_releases;
 
 pub const REPO: &str = "skuza-oss/vodka";
@@ -311,6 +312,32 @@ fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, bytes
     );
 }
 
+/// Checks the release signature over the checksum file, when this build has a
+/// release key compiled in. Without one there is nothing to check against, so
+/// the update continues on the SHA-256 comparison alone.
+///
+/// The signature sits beside the checksums in the same release, but it can only
+/// have been produced by the holder of the release key, so a host that rewrites
+/// `SHA256SUMS.txt` cannot also rewrite its signature.
+fn verify_release_signature(client: &Client, checksums_url: &str, checksums: &[u8]) -> Result<()> {
+    if !signature::configured() {
+        return Ok(());
+    }
+    let signature_url = format!("{checksums_url}.sig");
+    ensure!(allowed_update_url(&signature_url), "Refusing a release signature from an unknown host");
+    let response = client
+        .get(&signature_url)
+        .send()
+        .with_context(|| format!("Downloading {CHECKSUMS_NAME}.sig"))?;
+    ensure!(
+        response.status().is_success(),
+        "This release is not signed ({CHECKSUMS_NAME}.sig download returned HTTP {}). Refusing to install it.",
+        response.status()
+    );
+    let text = history::response_text(response, 4 * 1024).context("Reading the release signature")?;
+    signature::verify(checksums, &text).map(|_| ())
+}
+
 fn download_verified_zip(
     app: &AppHandle,
     client: &Client,
@@ -352,6 +379,7 @@ fn download_verified_zip(
         sums_resp.status()
     );
     let sums_text = history::response_text(sums_resp, 64 * 1024).context("Reading SHA256SUMS.txt")?;
+    verify_release_signature(client, checksums_url, sums_text.as_bytes())?;
     let expected_hash = parse_checksum(&sums_text, ASSET_NAME)
         .with_context(|| format!("SHA256SUMS.txt did not contain a SHA-256 entry for {ASSET_NAME}"))?;
 
