@@ -80,6 +80,9 @@ const BUTTONS: [(c_int, u32); 15] = [
 ];
 /// `SDL_GamepadAxis`: left x and y, right x and y, left and right trigger.
 const AXES: usize = 6;
+/// `SDL_GamepadType` of the Xbox One and Series pads, others' made for them
+/// included.
+const XBOX_ONE: c_int = 3;
 
 /// SDL's hints for a process that is not SDL's app, set before it starts
 /// (`SDL_hints.h`).
@@ -167,6 +170,7 @@ api! {
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
+    get_real_gamepad_type: c"SDL_GetRealGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
@@ -259,6 +263,8 @@ struct Snapshot {
     changes: u32,
     /// Whether this pad is a PlayStation controller (DualSense / DualShock 4).
     is_playstation: bool,
+    /// Whether it is an Xbox One or Series pad.
+    is_xbox_one: bool,
 }
 
 /// Between the thread and the source.
@@ -287,6 +293,10 @@ impl Source for Sdl {
 
     fn pad_is_playstation(&self, slot: usize) -> bool {
         lock(&self.shared.pads)[slot].is_some_and(|p| p.is_playstation)
+    }
+
+    fn pad_may_have_trigger_motors(&self, slot: usize) -> bool {
+        lock(&self.shared.pads)[slot].is_some_and(|p| p.is_xbox_one)
     }
 
     fn keys(&mut self) -> Vec<KeyState> {
@@ -375,6 +385,7 @@ struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
+    is_xbox_one: bool,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<(Motors, Instant)>,
@@ -533,12 +544,15 @@ impl Thread<'_> {
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
             let is_playstation = is_playstation_name(&name);
-            tracing::info!(slot, is_playstation, "host pads: connected: {name}");
+            // SAFETY: an open gamepad.
+            let is_xbox_one = unsafe { (self.api.get_real_gamepad_type)(gamepad) } == XBOX_ONE;
+            tracing::info!(slot, is_playstation, is_xbox_one, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
+                is_xbox_one,
                 raw,
                 rumble: None,
             });
@@ -548,6 +562,7 @@ impl Thread<'_> {
                 down: raw.down(),
                 changes: self.changes[slot],
                 is_playstation,
+                is_xbox_one,
             });
         }
     }
@@ -568,6 +583,7 @@ impl Thread<'_> {
                     down: raw.down(),
                     changes: self.changes[slot],
                     is_playstation: is_playstation_name(&pad.name),
+                    is_xbox_one: pad.is_xbox_one,
                 });
             }
         }

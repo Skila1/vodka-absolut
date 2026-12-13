@@ -22,7 +22,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -33,6 +33,7 @@ use crate::{HleExport, HleModule};
 
 mod feedback;
 mod haptics;
+mod impulse;
 pub(crate) mod menumouse;
 pub mod mnk;
 pub mod playstation;
@@ -220,6 +221,7 @@ pub fn shutdown() {
     #[cfg(windows)]
     {
         haptics::stop();
+        impulse::stop();
         playstation::stop_rumble();
     }
 }
@@ -306,6 +308,11 @@ trait Source: Send {
     /// Whether the pad in host slot `slot` is a PlayStation controller.
     fn pad_is_playstation(&self, _slot: usize) -> bool {
         false
+    }
+    /// Whether the pad in host slot `slot` can be one with trigger motors;
+    /// XInput does not tell.
+    fn pad_may_have_trigger_motors(&self, _slot: usize) -> bool {
+        true
     }
     /// Add scripted input only after sampling real host activity.
     fn apply_script(&mut self, _slot_zero: &mut Option<PadState>) {}
@@ -1462,6 +1469,10 @@ pub struct Hub {
     motor_targets: Mutex<Vec<MotorTarget>>,
     /// Newest pending motor request, packed by [`Feedback::motors`].
     rumble: AtomicU64,
+    /// For [`impulse`]: how many motor targets are pads that may have trigger
+    /// motors, and how far the triggers are pulled (left, right; `f32` bits).
+    impulse_pads: AtomicUsize,
+    pulls: [AtomicU32; 2],
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -1495,6 +1506,8 @@ impl Hub {
             rumbler: Mutex::new(source.rumbler()),
             motor_targets: Mutex::new(Vec::new()),
             rumble: AtomicU64::new(0),
+            impulse_pads: AtomicUsize::new(0),
+            pulls: Default::default(),
             source: Mutex::new(source),
             state: Mutex::new(State {
                 slots: Default::default(),
@@ -1535,23 +1548,36 @@ impl Hub {
             larp_tracy::thread_name("gameinput: rumble");
             let mut last = Feedback::default();
             let mut previous = Vec::new();
+            let mut held = Motors::default();
             loop {
                 std::thread::sleep(POLL);
-                hub.rumble(&mut last, &mut previous);
+                hub.rumble(&mut last, &mut previous, &mut held);
             }
         });
         hub
     }
 
-    /// Route the newest motor levels to the active input source.
-    fn rumble(&self, last: &mut Feedback, previous: &mut Vec<MotorTarget>) {
-        let wanted = Motors(self.rumble.swap(0, Ordering::Relaxed));
-        let send = wanted.needs_send(last, Feedback::current());
+    /// Route the newest motor levels to the active input source. `held`: the
+    /// title's last request.
+    fn rumble(&self, last: &mut Feedback, previous: &mut Vec<MotorTarget>, held: &mut Motors) {
+        let mut wanted = Motors(self.rumble.swap(0, Ordering::Relaxed));
+        let mut send = wanted.needs_send(last, Feedback::current());
         // Snapshot changes only. Never hold up a poll on slow host I/O.
         let changed = {
             let targets = lock(&self.motor_targets);
             (*targets != *previous).then(|| targets.clone())
         };
+        if impulse::wanted() {
+            if wanted.0 != 0 {
+                *held = wanted;
+            }
+            let pulls = self.pulls.each_ref().map(|pull| f32::from_bits(pull.load(Ordering::Relaxed)));
+            impulse::drive(self.impulse_pads.load(Ordering::Relaxed), held.speeds(), pulls);
+            // A pad it let go is a target again: it gets the levels held.
+            if changed.is_some() {
+                (wanted, send) = (*held, true);
+            }
+        }
         if !send && changed.is_none() {
             return;
         }
@@ -1574,18 +1600,21 @@ impl Hub {
     fn poll(&self, auto: &mut AutoHid, reports: &mut Vec<(u64, PadState)>) {
         stats::poll_begins();
         let mode = playstation::mode();
-        let (mut pads, ps_slots, keys, scripted) = {
+        let (mut pads, ps_slots, trigger_motors, keys, scripted) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let ps_slots: [bool; PADS] = std::array::from_fn(|slot| source.pad_is_playstation(slot));
+            let trigger_motors: [bool; PADS] = std::array::from_fn(|slot| {
+                pads[slot].is_some() && !ps_slots[slot] && source.pad_may_have_trigger_motors(slot)
+            });
             let mut scripted = pads[0];
             source.apply_script(&mut scripted);
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
-            (pads, ps_slots, keys, scripted)
+            (pads, ps_slots, trigger_motors, keys, scripted)
         };
         auto.sample_into(mode, &pads, &ps_slots, reports, playstation::pads_into);
         {
@@ -1598,6 +1627,11 @@ impl Hub {
                 }
             }
             auto.motor_targets(mode, &pads, reports, &mut targets);
+            let impulse_pad = |target: &MotorTarget| matches!(target, MotorTarget::Host(slot) if trigger_motors[*slot]);
+            self.impulse_pads.store(targets.iter().filter(|target| impulse_pad(target)).count(), Ordering::Relaxed);
+            if impulse::active() {
+                targets.retain(|target| !impulse_pad(target));
+            }
         }
         let activity = host_activity(&pads, &ps_slots);
         pads[0] = scripted;
@@ -1616,6 +1650,9 @@ impl Hub {
         let keys = record_keys(keys);
         let host_pad = joined_input(mode, &pads, hid_ps_pad);
         let (pad, keys) = menu_input(host_pad, perf_key(keys));
+        for (pull, trigger) in self.pulls.iter().zip([pad.left_trigger, pad.right_trigger]) {
+            pull.store(trigger.to_bits(), Ordering::Relaxed);
+        }
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
         self.deliver(events);
@@ -2187,9 +2224,8 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-// shortcut: trigger motors are dropped. XInput has none; SDL drives them
-// (`SDL_RumbleGamepadTriggers`) on pads that have them, and is not asked to.
-// The title sends trigger levels in slot 0x50.
+// The title's trigger levels here are always 0: its trigger effects are taken
+// before it drops them (`playstation::apply_hook`, `impulse`).
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };

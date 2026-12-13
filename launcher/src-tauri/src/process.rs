@@ -326,6 +326,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DS_HAPTICS",
     "LARP_DS_TRIGGER_STRENGTH",
     "LARP_DS_LIGHTBAR",
+    "LARP_XBOX_TRIGGERS",
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
@@ -600,6 +601,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if launch.ds_lightbar != "dynamic" && !launch.ds_lightbar.is_empty() {
         child.env("LARP_DS_LIGHTBAR", &launch.ds_lightbar);
+    }
+    if matches!(launch.xbox_triggers.as_str(), "weak" | "medium" | "strong") {
+        child.env("LARP_XBOX_TRIGGERS", &launch.xbox_triggers);
     }
     if let Some(bias) = launch.mip_bias {
         child.env("LARP_MIP_BIAS", bias.to_string());
@@ -2201,6 +2205,7 @@ mod tests {
         launch.ds_haptics = false;
         launch.ds_trigger_strength = "weak".into();
         launch.ds_lightbar = "off".into();
+        launch.xbox_triggers = "strong".into();
         launch.mip_bias = Some(-0.5);
         launch.kept_mips_mb = Some(1024);
         launch.dstorage_cache_gb = Some(4);
@@ -2221,6 +2226,7 @@ mod tests {
             "LARP_D3D12_DRED",
             "LARP_DUALSENSE",
             "LARP_DS_SDL",
+            "LARP_XBOX_TRIGGERS",
         ] {
             assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
         }

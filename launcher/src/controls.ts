@@ -160,6 +160,18 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'xboxTriggers',
+    label: 'Impulse Triggers',
+    description: 'Vibrates LT and RT with the game’s trigger effects. Needs an Xbox One or Series controller.',
+    control: 'select',
+    choices: [
+      ['off', 'Off'],
+      ['weak', 'Weak'],
+      ['medium', 'Medium'],
+      ['strong', 'Strong'],
+    ],
+  },
+  {
     key: 'ultrawide',
     label: 'Ultrawide',
     description: 'Fits the game and menus to a wide screen.',

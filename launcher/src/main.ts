@@ -2205,6 +2205,11 @@ function renderKeybindsTab(): string {
     </div>
 
     <div class="adv-section">
+      <h3 class="adv-section-title">${tx('Xbox Controller')}</h3>
+      <div class="flat-rows">${renderFieldByKey('xboxTriggers')}</div>
+    </div>
+
+    <div class="adv-section">
       <h3 class="adv-section-title">${tx('Mouse, Aim & Sprint')}</h3>
       <div class="flat-rows">
         ${renderBindingSwitch('nativeAim', 'Native 1:1 Mouse Aim',
