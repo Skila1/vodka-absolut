@@ -52,6 +52,15 @@ To watch the opening videos, turn off **Settings → Game & Paths → Skip Intro
 
 First-person FOV requires the supported 1.0.2.1 game executable. Open **Settings → Graphics → First-person FOV** or use **F10 → Picture** in the game. Select **Default** to keep the original camera, or choose 70° to 120°. The number is the base horizontal angle on a 16:9 screen. Zoom and camera effects can change the visible angle. **F7** switches camera mode on supported builds.
 
+### HDR
+
+Turn on HDR in Windows, then turn on **HDR10** in **Settings → Graphics** and restart the game. The four sliders below it adjust the HDR picture. They are also in **F10 → Picture**, where changes apply right away. **Default** keeps the game's own value.
+
+- **HDR peak brightness** (`hdr_peak_brightness`, 400 to 4000 nits): the brightest highlights. Set it to your display's peak brightness. The game's default is 1000.
+- **HDR black level** (`hdr_black_level`, 0 to 100): lower values give deeper blacks. The game's default is 50.
+- **HDR brightness** (`hdr_brightness`, 0 to 100): overall picture brightness. Highlights stay under the peak brightness. The game's default is 50.
+- **HDR HUD brightness** (`hdr_paper_white`, 80 to 500 nits, or `LARP_HDR_PAPER_WHITE`): the HUD, the game's menus and the F9 and F10 overlays. The default is 150.
+
 ### Linux preview
 
 Use a portable ZIP that includes the `linux` directory. Follow the [Linux guide](linux/README.md) to set up Proton with umu or a configured Wine prefix with vkd3d-proton. If you need the verified compiler, run `bash linux/setup.sh --install-compiler`. Then run `bash linux/setup.sh --check` and `bash linux/run.sh --config`. This launches the command-line runtime. Full gameplay testing is still needed.

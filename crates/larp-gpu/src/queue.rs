@@ -1167,6 +1167,7 @@ extern "system" fn present(
         }
     }
     crate::capture::frame_drew(frame, crate::draw::drawn());
+    crate::draw::presented(crate::draw::drawn());
     #[cfg(feature = "diagnostics")]
     if crate::capture::listed(frame) {
         crate::capture::dump_targets(frame);

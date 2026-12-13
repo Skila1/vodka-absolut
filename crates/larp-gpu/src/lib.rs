@@ -145,6 +145,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
+pub use draw::world_drawn_for;
 pub use host::{
     alt_enter, ask_display_mode, ask_monitor, closes_game_window, display_mode_status, monitor_status, on_background_thread,
     on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,

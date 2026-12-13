@@ -2069,6 +2069,28 @@ pub(crate) fn drawn() -> u64 {
     DRAW_COUNTERS.iter().map(|s| s.drawn.load(Ordering::Relaxed)).sum()
 }
 
+/// Since when every present has followed 500 draws or more (the title's
+/// world; as `LARP_CAPTURE_WORLD` tells it from menus and loading screens).
+static WORLD_SINCE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// At a present: `drawn`, the draws run on the host so far.
+pub(crate) fn presented(drawn: u64) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let frame = drawn.saturating_sub(LAST.swap(drawn, Ordering::Relaxed));
+    let mut since = WORLD_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    if frame >= 500 {
+        since.get_or_insert_with(std::time::Instant::now);
+    } else {
+        *since = None;
+    }
+}
+
+/// How long the title has drawn its world without a break (every present
+/// after 500 draws or more), if the last present did.
+pub fn world_drawn_for() -> Option<std::time::Duration> {
+    WORLD_SINCE.lock().unwrap_or_else(|e| e.into_inner()).map(|t| t.elapsed())
+}
+
 /// The draws traced since the last present (diagnostics builds, with
 /// debug logging for this module): logged when the frame comes out black.
 #[cfg(feature = "diagnostics")]
