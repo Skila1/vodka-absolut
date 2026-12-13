@@ -1312,19 +1312,19 @@ impl Decoder {
             }
             // Quantisation step (16-bit samples: 90 * 16 >> 4).
             let mut quant_step = 90;
-            let mut step = b.signed(6);
+            let step = b.signed(6);
             quant_step += step;
             if step == -32 || step == 31 {
                 let negative = step == -32;
                 let mut quant = 0;
-                while b.pos + 5 < b.end {
-                    step = b.read(5) as i32;
-                    if step != 31 {
+                while b.pos + 5 <= b.end {
+                    let ext = b.read(5) as i32;
+                    quant += ext;
+                    if ext != 31 {
                         break;
                     }
-                    quant += 31;
                 }
-                quant_step += if negative { -(quant + step) } else { quant + step };
+                quant_step += if negative { -quant } else { quant };
             }
             if self.channels_for_cur_subframe == 1 {
                 self.ch[self.channel_indexes[0]].quant_step = quant_step;
@@ -1870,6 +1870,75 @@ mod tests {
         assert_eq!(
             [log2(0), log2(1), log2(2), log2(511), log2(512)],
             [0, 0, 1, 8, 9]
+        );
+    }
+
+    /// Pack `(value, bit_count)` pairs MSB-first for `Bits`.
+    fn pack_bits(fields: &[(u32, u32)]) -> (Vec<u8>, usize) {
+        let mut out = Vec::new();
+        let mut cur = 0u8;
+        let mut used = 0u32;
+        let mut total = 0usize;
+        for &(val, count) in fields {
+            for shift in (0..count).rev() {
+                cur = (cur << 1) | (((val >> shift) & 1) as u8);
+                used += 1;
+                total += 1;
+                if used == 8 {
+                    out.push(cur);
+                    cur = 0;
+                    used = 0;
+                }
+            }
+        }
+        if used > 0 {
+            out.push(cur << (8 - used));
+        }
+        (out, total)
+    }
+
+    fn subframe_quant_step(quant_fields: &[(u32, u32)]) -> i32 {
+        let mut dec = Decoder::new(1, 48_000);
+        dec.ch[0].num_subframes = 1;
+        dec.ch[0].subframe_len[0] = FRAME_SAMPLES;
+        // Subframe header for 1 channel: fill=0, reserved=0, transmit_coefs=1,
+        // transmit_num_vec_coeffs=0, followed by the 6-bit step and any extensions.
+        let mut fields = vec![(0, 1), (0, 1), (1, 1), (0, 1)];
+        fields.extend_from_slice(quant_fields);
+        let (data, end) = pack_bits(&fields);
+        let mut b = Bits {
+            data: &data,
+            pos: 0,
+            end,
+        };
+        let _ = dec.subframe(&mut b);
+        dec.ch[0].quant_step
+    }
+
+    #[test]
+    fn quant_step_extension_handles_exact_and_short_bit_boundaries() {
+        // Exact 5-bit boundary (b.pos + 5 == b.end): step=-32 (0b100000), ext=1.
+        assert_eq!(subframe_quant_step(&[(0b10_0000, 6), (1, 5)]), 90 - 32 - 1);
+        // Zero bits remaining for extension: must not reuse initial 6-bit step.
+        assert_eq!(subframe_quant_step(&[(0b10_0000, 6)]), 90 - 32);
+        assert_eq!(subframe_quant_step(&[(0b01_1111, 6)]), 90 + 31);
+        // Loop terminates after reading 31 with < 5 bits left: must not double-count 31.
+        assert_eq!(
+            subframe_quant_step(&[(0b01_1111, 6), (31, 5)]),
+            90 + 31 + 31
+        );
+        assert_eq!(
+            subframe_quant_step(&[(0b10_0000, 6), (31, 5), (0, 4)]),
+            90 - 32 - 31
+        );
+        // Multi-chunk extension with extra bits remaining.
+        assert_eq!(
+            subframe_quant_step(&[(0b10_0000, 6), (31, 5), (5, 5), (0, 8)]),
+            90 - 32 - 31 - 5
+        );
+        assert_eq!(
+            subframe_quant_step(&[(0b01_1111, 6), (31, 5), (5, 5), (0, 8)]),
+            90 + 31 + 31 + 5
         );
     }
 }
