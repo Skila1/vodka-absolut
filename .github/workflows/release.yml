@@ -1,0 +1,96 @@
+name: Release
+
+# Builds the Windows release with scripts/build-release.ps1 and publishes it as a
+# GitHub release of this repository, which is where the launcher's updater looks
+# (launcher/src-tauri/src/updater.rs, REPO). Push a tag such as v0.7.1 whose
+# version matches the launcher manifests and the top CHANGELOG.md heading, or
+# run it by hand from the Actions tab with that tag.
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build and publish (for example v0.7.1)'
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-2025
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: powershell
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install pnpm
+        run: npm install --global pnpm@11.21.0
+
+      - name: Install NSIS when the runner lacks it
+        run: |
+          $found = Get-Command makensis.exe -ErrorAction SilentlyContinue
+          if (-not $found) {
+            foreach ($candidate in @("${env:ProgramFiles(x86)}\NSIS\makensis.exe", "$env:ProgramFiles\NSIS\makensis.exe")) {
+              if (Test-Path -LiteralPath $candidate) { $found = $candidate; break }
+            }
+          }
+          if (-not $found) {
+            choco install nsis --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw 'NSIS install failed.' }
+          }
+
+      - name: Check the tag matches the release version
+        run: |
+          $manifest = Get-Content -Raw launcher\src-tauri\tauri.conf.json | ConvertFrom-Json
+          if ($env:TAG -cne "v$($manifest.version)") {
+            throw "Tag $env:TAG does not match launcher version $($manifest.version)."
+          }
+
+      - name: Build the release
+        run: .\scripts\build-release.ps1
+
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          $text = Get-Content -Raw CHANGELOG.md
+          $match = [regex]::Match($text, '(?ms)^## (\d\S*)[^\r\n]*\r?\n(.*?)(?=^## |\z)')
+          if (-not $match.Success) { throw 'No release section in CHANGELOG.md.' }
+          $title = ([regex]::Match($text, '(?m)^## (\d[^\r\n]*)')).Groups[1].Value.Trim()
+          Set-Content -LiteralPath dist\release-notes.md -Value $match.Groups[2].Value.Trim() -Encoding utf8
+          "RELEASE_TITLE=v$title" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $assets = @('dist\vodka-win64.zip', 'dist\SHA256SUMS.txt')
+          foreach ($optional in @('dist\VODKA-Setup.exe', 'dist\SHA256SUMS.txt.sig')) {
+            if (Test-Path -LiteralPath $optional) { $assets += $optional }
+          }
+          # The launcher ignores drafts and pre-releases, so publish a full release.
+          $ErrorActionPreference = 'Continue'
+          gh release view $env:TAG --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG @assets --clobber --repo $env:GITHUB_REPOSITORY
+          } else {
+            gh release create $env:TAG @assets --repo $env:GITHUB_REPOSITORY --verify-tag --latest --title $env:RELEASE_TITLE --notes-file dist\release-notes.md
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Publishing $env:TAG failed." }

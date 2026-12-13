@@ -21,7 +21,12 @@ mod install;
 mod signature;
 pub use history::previous_releases;
 
-pub const REPO: &str = "skuza-oss/vodka";
+pub const REPO: &str = "Skila1/vodka-absolut";
+
+/// The git.gtahub.st mirror carries upstream skuza-oss/vodka releases, not
+/// this fork's, so falling back to it would offer upstream builds over the
+/// fork. Updates come from this fork's GitHub releases only.
+pub(crate) const MIRROR_ENABLED: bool = false;
 
 /// Where releases are published. GitHub is asked first; the mirror on
 /// git.gtahub.st (Forgejo, same release JSON shape) is used when GitHub
@@ -42,7 +47,7 @@ impl Source {
 
     fn api(self) -> &'static str {
         match self {
-            Source::GitHub => "https://api.github.com/repos/skuza-oss/vodka/releases",
+            Source::GitHub => "https://api.github.com/repos/Skila1/vodka-absolut/releases",
             Source::Mirror => "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases",
         }
     }
@@ -290,6 +295,7 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
 pub fn check() -> Result<UpdateInfo> {
     match check_source(Source::GitHub) {
         Ok(info) => Ok(info),
+        Err(github) if !MIRROR_ENABLED => Err(github.context("Could not check for updates on GitHub")),
         Err(github) => check_source(Source::Mirror).map_err(|mirror| {
             anyhow!("Could not check for updates. GitHub: {github:#}. git.gtahub.st: {mirror:#}")
         }),
@@ -620,7 +626,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         Ok(package) => package,
         // GitHub answered the check but the download failed: take the same
         // version from the mirror, verified against the mirror's checksums.
-        Err(github) if info.source == Source::GitHub.name() => {
+        Err(github) if MIRROR_ENABLED && info.source == Source::GitHub.name() => {
             let mirror = history::release(Source::Mirror, Some(&format!("v{}", info.latest_version))).map_err(|e| {
                 anyhow!("Download from GitHub failed ({github:#}); the mirror could not be reached either ({e:#})")
             })?;
@@ -959,12 +965,12 @@ mod tests {
     #[test]
     fn allowed_github_hosts_rejects_untrusted_urls() {
         assert!(allowed_update_url(
-            "https://github.com/skuza-oss/vodka/releases/download/v0.2.0/vodka-win64.zip"
+            "https://github.com/Skila1/vodka-absolut/releases/download/v0.2.0/vodka-win64.zip"
         ));
         assert!(allowed_update_url(
             "https://objects.githubusercontent.com/abc/vodka-win64.zip"
         ));
-        assert!(!allowed_update_url("http://github.com/skuza-oss/vodka"));
+        assert!(!allowed_update_url("http://github.com/Skila1/vodka-absolut"));
         assert!(allowed_update_url(
             "https://git.gtahub.st/attachments/0b5a598c-ceb8-453a-b96b-795148bcf850"
         ));
