@@ -338,6 +338,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
+    "LARP_UI_LANG",
 ];
 
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
