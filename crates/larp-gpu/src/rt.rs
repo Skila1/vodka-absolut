@@ -3711,17 +3711,22 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 flags &= !0x20;
             }
             let updating = flags & 0x20 != 0;
-            if updating {
+            if updating && larp_shader::emit::host_nvidia() {
                 // In-place AS updates must not re-flag ALLOW_COMPACTION or emit post-build
                 // compacted-size queries on NVIDIA, avoiding Xid 109 / CardWait hangs on
-                // updated/compacted BLASes.
+                // updated/compacted BLASes. Elsewhere an update keeps the flags of the build it
+                // updates, as D3D12 requires: on AMD (RX 7800 XT), dropping ALLOW_COMPACTION
+                // caused compacting copies of updated structures to be rejected as oversized
+                // and rays missed those structures (iceboerg00/larp-amd 5414ec2).
                 flags &= !ALLOW_COMPACTION;
             }
             let instance_descs = instances.map_or(0, |t| t.0);
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
             // Keep the driver allocation outside the structure map's write lock.
-            let post_for_job = compaction_buffer(&post, flags, || post_build(max_slots));
+            // Only a full build can emit a compacted size post-build query.
+            let post_flags = if updating { flags & !ALLOW_COMPACTION } else { flags };
+            let post_for_job = compaction_buffer(&post, post_flags, || post_build(max_slots));
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
             // structure the same bytes; an update is in place there. A rehydrate's (a prebuilt
