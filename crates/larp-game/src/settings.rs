@@ -69,6 +69,9 @@ pub enum Target {
     /// How the presentation window is shown (`larp_gpu::ask_display_mode`):
     /// 0 windowed, 1 borderless fullscreen (default; Alt+Enter toggles).
     DisplayMode,
+    /// Which display borderless fullscreen covers (`larp_gpu::ask_monitor`):
+    /// 0 the one the window opens on, n the nth by Windows device name.
+    Monitor,
     /// HDR10 output (`larp_gpu::hdr::ask_hdr`): 0 off (SDR), 1 on (HDR10).
     Hdr,
     /// Composite draw distance scale (`lod_scale`, `grass_lod`, and inverse
@@ -103,6 +106,7 @@ impl Target {
             Target::FirstPersonFov => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
+            Target::Monitor => Some("auto"),
             Target::Hdr => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
         }
@@ -127,6 +131,7 @@ impl Target {
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
             | Target::DisplayMode
+            | Target::Monitor
             | Target::Hdr
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -416,6 +421,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("borderless", 1.0), c("windowed", 0.0)],
         when: When::Now,
         env: Some("LARP_DISPLAY_MODE"),
+    },
+    Setting {
+        key: "monitor",
+        page: Page::Picture,
+        label: "Monitor",
+        about: "Which display borderless fullscreen covers, numbered as in Windows display settings. Auto: the one the game window opens on.",
+        target: Target::Monitor,
+        choices: &[c("auto", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
+        when: When::Now,
+        env: Some("LARP_MONITOR"),
     },
     Setting {
         key: "hdr",

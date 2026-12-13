@@ -1003,6 +1003,8 @@ export default {
   "Window and controller support.": "Supporto per finestre e controller.",
   "Window controls": "Comandi della finestra",
   "Window mode": "Modalità finestra",
+  "Monitor": "Monitor",
+  "Display used by borderless fullscreen, numbered as in Windows display settings.": "Schermo usato dalla modalità a schermo intero senza bordi, numerato come nelle impostazioni schermo di Windows.",
   "Windowed": "In finestra",
   "Windows pagefile": "File di paging di Windows",
   "Windows ran out of virtual memory (os error 1455). Commit limit was exhausted. {0}": "Windows ha esaurito la memoria virtuale (os error 1455). È stato raggiunto il limite di memoria allocabile. {0}",

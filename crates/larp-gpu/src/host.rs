@@ -16859,6 +16859,67 @@ pub fn display_mode_status() -> String {
     }
 }
 
+/// Display requested by settings (`ask_monitor`): 0 the one the window is on,
+/// n the nth by Windows device name (`\\.\DISPLAY1` is 1).
+static MONITOR_ASKED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The attached displays, ordered by device name.
+fn displays() -> Vec<windows::Win32::Graphics::Gdi::HMONITOR> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+    };
+    extern "system" fn visit(monitor: HMONITOR, _: HDC, _: *mut RECT, found: LPARAM) -> windows::core::BOOL {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: `found` is the vector `displays` passed; `info` is sized for the EX form.
+        unsafe {
+            if GetMonitorInfoW(monitor, (&raw mut info).cast::<MONITORINFO>()).as_bool() {
+                let len = info.szDevice.iter().position(|&c| c == 0).unwrap_or(info.szDevice.len());
+                let name = String::from_utf16_lossy(&info.szDevice[..len]);
+                (*(found.0 as *mut Vec<(String, HMONITOR)>)).push((name, monitor));
+            }
+        }
+        true.into()
+    }
+    let mut found: Vec<(String, HMONITOR)> = Vec::new();
+    // SAFETY: the callback only pushes to `found`, which outlives the call.
+    let _ = unsafe { EnumDisplayMonitors(None, None, Some(visit), LPARAM(&raw mut found as isize)) };
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found.into_iter().map(|(_, m)| m).collect()
+}
+
+/// The monitor the borderless window covers: the one asked for, else the
+/// one `hwnd` is on.
+fn target_monitor(hwnd: HWND) -> windows::Win32::Graphics::Gdi::HMONITOR {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    // SAFETY: a plain query of our caller's window.
+    let nearest = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    match usize::from(MONITOR_ASKED.load(Ordering::Acquire)) {
+        0 => nearest,
+        n => displays().get(n - 1).copied().unwrap_or(nearest),
+    }
+}
+
+/// Picks the display borderless fullscreen covers (0: the window's own).
+/// Before the window exists it is remembered for startup; after, a
+/// borderless window moves over at once.
+pub fn ask_monitor(number: u8) {
+    MONITOR_ASKED.store(number, Ordering::Release);
+    let hwnd = SHOWN_IN.load(Ordering::Acquire);
+    if hwnd != 0 {
+        post_refit(HWND(hwnd as *mut std::ffi::c_void));
+    }
+}
+
+/// Line for the in-game menu: how many displays Windows reports.
+pub fn monitor_status() -> String {
+    if SHOWN_IN.load(Ordering::Acquire) == 0 {
+        return String::new();
+    }
+    format!("{} display(s) found", displays().len())
+}
+
 /// For the procedure of a window (the title's, through `larp-hle`, or
 /// ours), before anything else sees `message`: handles our display-mode
 /// message, topmost Z-order maintenance on `WM_ACTIVATE`, and Alt+Enter in
@@ -17191,7 +17252,7 @@ impl Drop for PerMonitorDpiAwareness {
 /// is one, puts back its frame, place and size. On the window's thread.
 fn switch_borderless(hwnd: HWND) {
     let _dpi = PerMonitorDpiAwareness::enter();
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
     // Not held while the window is moved: that sends it messages.
     let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
     // SAFETY: our caller's window, on its own thread; plain calls on it.
@@ -17214,7 +17275,7 @@ fn switch_borderless(hwnd: HWND) {
         let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
         let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         if GetWindowPlacement(hwnd, &mut placement).is_err()
-            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
+            || !GetMonitorInfoW(target_monitor(hwnd), &mut monitor).as_bool()
         {
             tracing::warn!("display mode: the window's place or its monitor is not known; staying windowed");
             return;
@@ -17278,12 +17339,10 @@ struct Fit {
 /// leaves bars; `None` if the monitor is not known. On the window's thread.
 fn fit_borderless(hwnd: HWND) -> Option<Fit> {
     let _dpi = PerMonitorDpiAwareness::enter();
-    use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-    };
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
     // SAFETY: our caller's window and our backdrop, on the window's thread.
     unsafe {
-        let handle = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let handle = target_monitor(hwnd);
         let mut monitor = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()

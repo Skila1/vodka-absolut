@@ -1003,6 +1003,8 @@ export default {
   "Window and controller support.": "Obsługa okien i kontrolerów.",
   "Window controls": "Przyciski okna",
   "Window mode": "Tryb wyświetlania",
+  "Monitor": "Monitor",
+  "Display used by borderless fullscreen, numbered as in Windows display settings.": "Wyświetlacz używany w trybie pełnoekranowym bez ramek, numerowany jak w ustawieniach ekranu systemu Windows.",
   "Windowed": "W oknie",
   "Windows pagefile": "Plik stronicowania systemu Windows",
   "Windows ran out of virtual memory (os error 1455). Commit limit was exhausted. {0}": "W systemie Windows zabrakło pamięci wirtualnej (os error 1455). Osiągnięto limit pamięci zadeklarowanej. {0}",

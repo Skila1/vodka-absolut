@@ -263,6 +263,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             _ => None,
         },
         Target::FirstPersonFov => None,
+        Target::Monitor => match text.trim().to_ascii_lowercase().as_str() {
+            "auto" | "0" => Some(0.0),
+            t => t.parse::<u8>().ok().filter(|n| (1..=4).contains(n)).map(f64::from),
+        },
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(&text),
@@ -315,6 +319,7 @@ fn ours(target: Target, value: Option<f64>) {
         }
         // Borderless fullscreen by default unless windowed is chosen.
         Target::DisplayMode => larp_gpu::ask_display_mode(value.is_none_or(|v| v >= 0.5)),
+        Target::Monitor => larp_gpu::ask_monitor(value.map_or(0, |v| v as u8)),
         Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
@@ -336,6 +341,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
+        Target::Monitor => larp_gpu::monitor_status(),
         Target::Hdr => larp_gpu::hdr::status(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
@@ -722,6 +728,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
             | Target::DisplayMode
+            | Target::Monitor
             | Target::Hdr
             | Target::DrawScale
             | Target::CrowdDensity
@@ -760,6 +767,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
             | Target::DisplayMode
+            | Target::Monitor
             | Target::Hdr
             | Target::DrawScale
             | Target::CrowdDensity

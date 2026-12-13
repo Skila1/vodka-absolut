@@ -1230,6 +1230,8 @@ export default {
   "Window and controller support.": "支援視窗和控制器。",
   "Window controls": "視窗控制",
   "Window mode": "視窗模式",
+  "Monitor": "顯示器",
+  "Display used by borderless fullscreen, numbered as in Windows display settings.": "無邊框全螢幕所使用的顯示器，編號與 Windows 顯示設定一致。",
   "Windowed": "視窗化",
   "Windows pagefile": "Windows 分頁檔",
   "Windows ran out of virtual memory (os error 1455). Commit limit was exhausted. {0}": "Windows 虛擬記憶體不足（os error 1455），已達記憶體認可上限。{0}",

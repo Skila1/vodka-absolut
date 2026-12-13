@@ -1003,6 +1003,8 @@ export default {
   "Window and controller support.": "Pencere ve oyun kumandası desteği.",
   "Window controls": "Pencere kontrolleri",
   "Window mode": "Pencere modu",
+  "Monitor": "Monitör",
+  "Display used by borderless fullscreen, numbered as in Windows display settings.": "Kenarlıksız tam ekranın kullandığı ekran; numaralandırma Windows ekran ayarlarındaki gibidir.",
   "Windowed": "Pencereli",
   "Windows pagefile": "Windows disk belleği dosyası",
   "Windows ran out of virtual memory (os error 1455). Commit limit was exhausted. {0}": "Windows'un sanal belleği tükendi (os error 1455). Ayrılabilir bellek sınırına ulaşıldı. {0}",

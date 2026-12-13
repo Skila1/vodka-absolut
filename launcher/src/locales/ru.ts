@@ -1257,6 +1257,8 @@ export default {
   "Window and controller support.": "Поддержка оконного режима и геймпада.",
   "Window controls": "Управление окном",
   "Window mode": "Режим окна",
+  "Monitor": "Монитор",
+  "Display used by borderless fullscreen, numbered as in Windows display settings.": "Дисплей для полноэкранного режима без рамки; нумерация как в параметрах экрана Windows.",
   "Windowed": "В окне",
   "Windows pagefile": "Файл подкачки Windows",
   "Windows ran out of virtual memory (os error 1455). Commit limit was exhausted. {0}": "Windows исчерпала лимит виртуальной памяти (ошибка ОС 1455). {0}",

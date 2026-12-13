@@ -1214,6 +1214,8 @@ export default {
   "Window and controller support.": "창 모드와 컨트롤러를 지원합니다.",
   "Window controls": "창 제어",
   "Window mode": "창 모드",
+  "Monitor": "모니터",
+  "Display used by borderless fullscreen, numbered as in Windows display settings.": "테두리 없는 전체 화면에 사용할 디스플레이이며, Windows 디스플레이 설정과 같은 번호를 씁니다.",
   "Windowed": "창 모드",
   "Windows pagefile": "Windows 페이징 파일",
   "Windows ran out of virtual memory (os error 1455). Commit limit was exhausted. {0}": "Windows 가상 메모리가 부족합니다(오류 1455). 메모리 커밋 한도에 도달했습니다. {0}",

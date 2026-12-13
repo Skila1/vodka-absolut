@@ -1199,6 +1199,8 @@ export default {
   "Window and controller support.": "支持窗口和手柄。",
   "Window controls": "窗口控制",
   "Window mode": "窗口模式",
+  "Monitor": "显示器",
+  "Display used by borderless fullscreen, numbered as in Windows display settings.": "无边框全屏所使用的显示器，编号与 Windows 显示设置一致。",
   "Windowed": "窗口化",
   "Windows pagefile": "Windows 页面文件",
   "Windows ran out of virtual memory (os error 1455). Commit limit was exhausted. {0}": "Windows 虚拟内存不足（os error 1455），已达到内存提交上限。{0}",

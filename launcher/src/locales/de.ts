@@ -1003,6 +1003,8 @@ export default {
   "Window and controller support.": "Unterstützung für Fenster und Controller.",
   "Window controls": "Fenstersteuerung",
   "Window mode": "Fenstermodus",
+  "Monitor": "Monitor",
+  "Display used by borderless fullscreen, numbered as in Windows display settings.": "Bildschirm für den randlosen Vollbildmodus, nummeriert wie in den Windows-Anzeigeeinstellungen.",
   "Windowed": "Im Fenster",
   "Windows pagefile": "Windows-Auslagerungsdatei",
   "Windows ran out of virtual memory (os error 1455). Commit limit was exhausted. {0}": "Windows hat keinen virtuellen Speicher mehr (os error 1455). Das Speicherlimit ist erreicht. {0}",

@@ -1238,6 +1238,8 @@ export default {
   "Window and controller support.": "Prise en charge du mode fenêtré et des manettes.",
   "Window controls": "Contrôles de la fenêtre",
   "Window mode": "Mode d’affichage",
+  "Monitor": "Écran",
+  "Display used by borderless fullscreen, numbered as in Windows display settings.": "Écran utilisé par le plein écran sans bordure, numéroté comme dans les paramètres d’affichage de Windows.",
   "Windowed": "Fenêtré",
   "Windows pagefile": "Fichier de pagination Windows",
   "Windows ran out of virtual memory (os error 1455). Commit limit was exhausted. {0}": "Windows a épuisé sa mémoire virtuelle (erreur système 1455). La limite de mémoire engagée a été atteinte. {0}",

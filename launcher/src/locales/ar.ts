@@ -1003,6 +1003,8 @@ export default {
   "Window and controller support.": "دعم النوافذ ووحدات التحكم.",
   "Window controls": "أزرار النافذة",
   "Window mode": "وضع العرض",
+  "Monitor": "الشاشة",
+  "Display used by borderless fullscreen, numbered as in Windows display settings.": "الشاشة المستخدمة في وضع ملء الشاشة بلا حدود، بنفس ترقيم إعدادات العرض في Windows.",
   "Windowed": "في نافذة",
   "Windows pagefile": "ملف ترحيل الصفحات في Windows",
   "Windows ran out of virtual memory (os error 1455). Commit limit was exhausted. {0}": "نفدت الذاكرة الظاهرية في Windows ‏(os error 1455). تم بلوغ حد الذاكرة المحجوزة. {0}",
