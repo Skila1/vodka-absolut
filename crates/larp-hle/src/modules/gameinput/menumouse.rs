@@ -5,8 +5,8 @@
 //! hook), left click is A, right click B, the wheel the d-pad's up and
 //! down, the side buttons the shoulders. On the map the cursor is the map's
 //! own: dragging with the left (or middle) button pans it 1:1, the wheel
-//! zooms about the cursor, a left click (no drag) is A (a waypoint), right
-//! click B, a middle click X.
+//! zooms about the cursor, a left click (no drag) is A (a waypoint;
+//! `LARP_MAP_CLICK=double`: a double click), right click B, a middle click X.
 //!
 //! The window's thread feeds it (`window_message`), the poll takes the pad
 //! it makes (`pad`), the title's map and menu threads take the cursor, drag
@@ -36,8 +36,51 @@ const DRAG_THRESHOLD_SQ: i32 = 16;
 /// Client-pixel motion squared required on the open map before mouse takes over the map cursor
 /// (ignores stationary/synthetic `WM_MOUSEMOVE` messages when a gamepad user opens the map).
 const MAP_CURSOR_ACTIVATE_SQ: i32 = 4;
-/// How long a click's button is pressed.
-const PULSE: Duration = Duration::from_millis(80);
+/// A click's button is pressed at least this long and for this many polls
+/// of the pad (a frame of 40 ms or more would see a fixed 80 ms press once
+/// or not at all), and no longer than the most.
+const PULSE_MIN: Duration = Duration::from_millis(60);
+const PULSE_MIN_POLLS: u32 = 2;
+const PULSE_MAX: Duration = Duration::from_millis(150);
+/// The second click of a double click on the map lands this close (squared
+/// client pixels) to the first.
+const DOUBLE_CLICK_SQ: i32 = 100;
+
+/// What places a waypoint on the map (`LARP_MAP_CLICK`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MapClick {
+    /// The default: one click, as before.
+    Single,
+    /// `double`: a double click, so a click to grab the map marks nothing.
+    Double,
+}
+
+fn map_click() -> MapClick {
+    static MODE: std::sync::OnceLock<MapClick> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_MAP_CLICK").ok().as_deref().map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("double") || v == "2" => MapClick::Double,
+            _ => MapClick::Single,
+        };
+        tracing::info!(?mode, "map: a waypoint takes a {} left click (LARP_MAP_CLICK=single|double)",
+            if mode == MapClick::Double { "double" } else { "single" });
+        mode
+    })
+}
+
+/// The longest gap between the two clicks of a double click: the system's.
+fn double_click_gap() -> Duration {
+    // SAFETY: a plain query.
+    let ms = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
+    Duration::from_millis(u64::from(ms.clamp(200, 900)))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Pulse {
+    button: u32,
+    at: Instant,
+    polls: u32,
+}
 /// A wheel notch on a menu: pressed this long, then let go this long.
 const WHEEL_PULSE: Duration = Duration::from_millis(70);
 const WHEEL_GAP: Duration = Duration::from_millis(40);
@@ -158,7 +201,10 @@ struct Ui {
     rmb: bool,
     xb1: bool,
     xb2: bool,
-    pulses: Vec<(u32, Instant)>,
+    pulses: Vec<Pulse>,
+    /// The map's last left click that pressed nothing (double click mode):
+    /// when and where.
+    last_click: Option<(Instant, (i32, i32))>,
     wheel_steps: i32,
     wheel_rest: i32,
     /// The wheel's press: up or down, and since when; then a gap until.
@@ -175,6 +221,7 @@ static UI: Mutex<Ui> = Mutex::new(Ui {
     xb1: false,
     xb2: false,
     pulses: Vec::new(),
+    last_click: None,
     wheel_steps: 0,
     wheel_rest: 0,
     wheel_now: None,
@@ -201,8 +248,50 @@ impl Ui {
     }
 
     fn pulse(&mut self, button: u32) {
-        self.pulses.retain(|(b, _)| *b != button);
-        self.pulses.push((button, Instant::now()));
+        self.pulse_at(button, Instant::now());
+    }
+
+    fn pulse_at(&mut self, button: u32, now: Instant) {
+        self.pulses.retain(|p| p.button != button);
+        self.pulses.push(Pulse { button, at: now, polls: 0 });
+    }
+
+    /// The pad buttons the pulses press at this poll (each poll counts).
+    fn take_pulses(&mut self, now: Instant) -> u32 {
+        self.pulses.retain(|p| {
+            let age = now.saturating_duration_since(p.at);
+            age < PULSE_MAX && (age < PULSE_MIN || p.polls < PULSE_MIN_POLLS)
+        });
+        self.pulses.iter_mut().fold(0, |v, p| {
+            p.polls += 1;
+            v | p.button
+        })
+    }
+
+    /// A left click on the map (no drag) at `at`: A, at once or on the
+    /// second click of a double click.
+    fn map_left_click(&mut self, at: (i32, i32), now: Instant, mode: MapClick, gap: Duration) {
+        if mode == MapClick::Single {
+            self.pulse_at(A, now);
+            return;
+        }
+        let second = self.last_click.is_some_and(|(t, (x, y))| {
+            let (dx, dy) = (at.0 - x, at.1 - y);
+            now.saturating_duration_since(t) <= gap && dx * dx + dy * dy <= DOUBLE_CLICK_SQ
+        });
+        if second {
+            self.last_click = None;
+            self.pulse_at(A, now);
+        } else {
+            self.last_click = Some((now, at));
+        }
+    }
+
+    /// A left click on the map, by the mode the run asked for.
+    fn map_click_now(&mut self, at: (i32, i32)) {
+        let mode = map_click();
+        let gap = if mode == MapClick::Double { double_click_gap() } else { Duration::ZERO };
+        self.map_left_click(at, Instant::now(), mode, gap);
     }
 
     /// Follows the mode: a new mode starts clean (a button held across
@@ -279,6 +368,8 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
                 set_map_cursor_active(true);
                 let step = ui.lmb.moved(at, norm).or_else(|| ui.mmb.moved(at, norm));
                 if let Some(((dx, dy), prev)) = step {
+                    // A drag between two clicks: they are no double click.
+                    ui.last_click = None;
                     let mut drag = lock(&DRAG);
                     match drag.as_mut() {
                         Some(s) => {
@@ -306,7 +397,7 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
         wm::WM_LBUTTONUP => {
             let was = std::mem::take(&mut ui.lmb);
             if map && was.down && !was.dragged {
-                ui.pulse(A);
+                ui.map_click_now(was.origin);
             }
         }
         wm::WM_MBUTTONDOWN if map => {
@@ -366,14 +457,25 @@ pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
         return PadState::default();
     }
     let held = |vk: u32| buttons_held & (1 << vk) != 0;
+    // A button the system has let go of but whose button-up the window has
+    // not seen yet (the key state changes before the message is taken): on
+    // the map, a press that did not drag is a click now, as the button-up
+    // would have made it; its button-up then finds nothing held.
+    let map = mode == UiMode::Map;
     if !held(1) {
-        ui.lmb = Held::default();
+        let was = std::mem::take(&mut ui.lmb);
+        if map && was.down && !was.dragged {
+            ui.map_click_now(was.origin);
+        }
     }
     if !held(2) {
         ui.rmb = false;
     }
     if !held(4) {
-        ui.mmb = Held::default();
+        let was = std::mem::take(&mut ui.mmb);
+        if map && was.down && !was.dragged {
+            ui.pulse(X);
+        }
     }
     if !held(5) {
         ui.xb1 = false;
@@ -382,8 +484,7 @@ pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
         ui.xb2 = false;
     }
     let now = Instant::now();
-    ui.pulses.retain(|(_, at)| now.duration_since(*at) < PULSE);
-    let mut buttons = ui.pulses.iter().fold(0, |v, (b, _)| v | b);
+    let mut buttons = ui.take_pulses(now);
     if mode == UiMode::Menu && ui.lmb.down {
         buttons |= A;
     }
@@ -452,5 +553,62 @@ mod tests {
         on_pad_activity();
         assert!(!map_cursor_active());
         assert_eq!(ZOOM_WHEEL.load(Ordering::Relaxed), 0);
+    }
+
+    const GAP: Duration = Duration::from_millis(500);
+
+    #[test]
+    fn a_pulse_lasts_two_polls_even_when_frames_are_long() {
+        let mut ui = Ui::default();
+        let t0 = Instant::now();
+        ui.pulse_at(A, t0);
+        // Polls 70 ms apart: past the 60 ms minimum, still two polls.
+        assert_eq!(ui.take_pulses(t0 + Duration::from_millis(1)), A);
+        assert_eq!(ui.take_pulses(t0 + Duration::from_millis(71)), A);
+        assert_eq!(ui.take_pulses(t0 + Duration::from_millis(141)), 0);
+        // One poll that comes past the most: gone.
+        ui.pulse_at(B, t0);
+        assert_eq!(ui.take_pulses(t0 + PULSE_MAX), 0);
+        // Many fast polls: held for the minimum time.
+        ui.pulse_at(X, t0);
+        for ms in [0u64, 10, 20, 30, 40, 50] {
+            assert_eq!(ui.take_pulses(t0 + Duration::from_millis(ms)), X, "{ms} ms");
+        }
+        assert_eq!(ui.take_pulses(t0 + Duration::from_millis(61)), 0);
+    }
+
+    #[test]
+    fn one_click_on_the_map_marks_nothing_and_a_double_click_marks() {
+        let mut ui = Ui::default();
+        let t0 = Instant::now();
+        ui.map_left_click((400, 300), t0, MapClick::Double, GAP);
+        assert_eq!(ui.take_pulses(t0), 0, "one click is no waypoint");
+        ui.map_left_click((404, 303), t0 + Duration::from_millis(250), MapClick::Double, GAP);
+        assert_eq!(ui.take_pulses(t0 + Duration::from_millis(251)), A);
+        // A third click starts a new pair.
+        let t1 = t0 + Duration::from_millis(400);
+        ui.pulses.clear();
+        ui.map_left_click((404, 303), t1, MapClick::Double, GAP);
+        assert_eq!(ui.take_pulses(t1), 0);
+    }
+
+    #[test]
+    fn slow_or_far_apart_clicks_are_no_double_click() {
+        let mut ui = Ui::default();
+        let t0 = Instant::now();
+        ui.map_left_click((400, 300), t0, MapClick::Double, GAP);
+        ui.map_left_click((400, 300), t0 + GAP + Duration::from_millis(1), MapClick::Double, GAP);
+        assert_eq!(ui.take_pulses(t0 + GAP + Duration::from_millis(2)), 0, "too slow");
+        let t1 = t0 + GAP + Duration::from_millis(100);
+        ui.map_left_click((460, 300), t1, MapClick::Double, GAP);
+        assert_eq!(ui.take_pulses(t1), 0, "too far");
+    }
+
+    #[test]
+    fn single_click_mode_marks_at_once() {
+        let mut ui = Ui::default();
+        let t0 = Instant::now();
+        ui.map_left_click((400, 300), t0, MapClick::Single, GAP);
+        assert_eq!(ui.take_pulses(t0), A);
     }
 }
