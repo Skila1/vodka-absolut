@@ -687,6 +687,7 @@ impl Module {
                     changed |= self.simplify_select_trees();
                     changed |= self.narrow_guarded_selects();
                     changed |= self.prune();
+                    changed |= self.branch_on_plain_conditions();
                     let reached = if passes & DEAD != 0 {
                         let effects = self.effects();
                         Some(self.drop_dead_insts(&effects))
@@ -4801,6 +4802,40 @@ impl Module {
             Op::Call(f, _) => effects[*f as usize] == Effect::Writes,
             _ => false,
         }
+    }
+
+    /// A branch on the negation of a condition goes on the condition, its two
+    /// ways exchanged: `br (xor c, true), a, b` is `br c, b, a`. One
+    /// instruction less where nothing else reads the negation.
+    ///
+    /// It is also the only form measured to hold on AMD's compiler (an RX
+    /// 7800 XT, driver of December 2026): the shadow tile classifier
+    /// (9991e29feaa26e3e) branched on `xor (icmp ne 0, phi), true` once the
+    /// facts of its early exit had made a `select c, exit, true` the plain
+    /// negation, and the scene lost its direct sunlight. The two forms compute
+    /// the same for every input, so the host's compiler is what tells them
+    /// apart. From iceboerg00/larp-amd 5414ec2 (amd-4.7).
+    fn branch_on_plain_conditions(&mut self) -> bool {
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let Some(Term::CondBr(mut c, mut t, mut f)) = self.blocks[b].term else {
+                continue;
+            };
+            if t == f {
+                continue;
+            }
+            let mut plain = false;
+            while let Some(x) = self.bool_not(c) {
+                c = x;
+                std::mem::swap(&mut t, &mut f);
+                plain = true;
+            }
+            if plain {
+                self.blocks[b].term = Some(Term::CondBr(c, t, f));
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Simplifies the CFG in place by folding identical-target conditional
