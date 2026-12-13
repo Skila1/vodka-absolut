@@ -1607,6 +1607,7 @@ fn progress() {
                         preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
                         "pipelines: startup queue drained, switching to steady workers"
                     );
+                    super::blobs::report_startup_cache();
                     super::shed_dxil();
                 }
                 if !HOLD.load(Ordering::Relaxed) {
