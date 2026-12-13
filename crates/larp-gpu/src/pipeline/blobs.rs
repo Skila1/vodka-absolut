@@ -1112,9 +1112,8 @@ fn write(dir: &Path, index: &DiskIndex, name: &str, blob: &[u8], replace: bool) 
 }
 
 /// Called once a second by the host's sweep: at most
-/// every 20 s, when the title created pipelines the list lacks or
-/// entries were written since the last time, the writer appends to the
-/// list and says the counts.
+/// every 20 s, the writer checkpoints new creations, blobs or manifest
+/// mappings and says the counts.
 pub(crate) fn save_soon() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
@@ -1123,7 +1122,7 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting() && WRITTEN.load(Relaxed) == written && !super::manifest::waiting() {
         return;
     }
     LAST.store(now, Relaxed);
@@ -1132,6 +1131,19 @@ pub(crate) fn save_soon() {
     // ([`run_writer`]); the job wakes one if all are idle.
     CREATED_WANTED.store(true, Release);
     send(Job::Created);
+}
+
+/// Driver fallback reasons are counts of attempts since process launch.
+pub(super) fn report_startup_cache() {
+    let refused: u64 = REFUSED.lock().unwrap_or_else(|e| e.into_inner()).values().sum();
+    tracing::info!(
+        loaded_with_blob = LOADED.load(Relaxed),
+        created_without_blob = MADE.load(Relaxed),
+        missing_blob = COUNTS.absent.load(Relaxed),
+        damaged_blob = COUNTS.damaged.load(Relaxed),
+        refused_blob = refused,
+        "pipeline blobs: startup cache results"
+    );
 }
 
 /// At the end (`end_title`): waits up to 2 s for the
