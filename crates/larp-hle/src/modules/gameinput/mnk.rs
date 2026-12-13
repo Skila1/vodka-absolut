@@ -25,7 +25,7 @@ use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, UP,
     VIEW, X, Y,
 };
-use crate::native_actions::{PadLayout, StickContext};
+use crate::native_actions::{PadLayout, PhoneDirection, StickContext};
 use crate::vehicle::{AutoCenterMode, Seat};
 
 /// The settings menu (F10) takes the input: the mouse rests and the cursor
@@ -357,6 +357,7 @@ impl Default for VehicleSettings {
 pub(crate) struct NativeActionSettings {
     pub enabled: bool,
     pub wheel_weapon_switch: bool,
+    pub wheel_phone_scroll: bool,
     // Per-poll pilot overrides. The saved wheel setting applies to both directions.
     pub reserve_wheel_up: bool,
     pub reserve_wheel_down: bool,
@@ -372,6 +373,7 @@ impl Default for NativeActionSettings {
         Self {
             enabled: true,
             wheel_weapon_switch: true,
+            wheel_phone_scroll: true,
             reserve_wheel_up: false,
             reserve_wheel_down: false,
             headlights: b'H',
@@ -453,6 +455,7 @@ VehicleAutoCenter = auto
 NativeActions = 1
 WheelWeaponSwitch = 1
 AutoPadLayout = 1
+WheelPhoneScroll = 1
 Headlights = H
 QuickThrow = G
 SwitchShoulder = X
@@ -957,6 +960,10 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
         }
         if out.eq_ignore_ascii_case("AutoPadLayout") || out.eq_ignore_ascii_case("auto_pad_layout") {
             b.auto_pad_layout = flag(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("WheelPhoneScroll") || out.eq_ignore_ascii_case("wheel_phone_scroll") {
+            b.native_actions.wheel_phone_scroll = flag(input).ok_or_else(err)?;
             continue;
         }
         let mut single = || {
@@ -1951,6 +1958,24 @@ fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     if len > 1.0 { (x / len, y / len) } else { (x, y) }
 }
 
+/// Return the extra pad button and lean axis for the driving modifiers.
+fn driving_modifiers(b: &Bindings, keys: &[KeyState], phone: bool, reserved: impl Fn(u8) -> bool) -> (u32, f32) {
+    // A side-specific horn or handbrake consumes just that side. A
+    // generic Shift/Ctrl binding consumes both physical keys.
+    let lean_held = |generic, left, right| {
+        !reserved(generic) && [left, right].into_iter().any(|vk| !reserved(vk) && key_held(keys, vk))
+    };
+    let shift = lean_held(0x10, 0xA0, 0xA1);
+    // Driving normally reserves Shift for leaning. Only restore the user's A
+    // binding on the phone, and respect left/right-specific bindings.
+    let confirm = phone && shift && b.buttons.iter().any(|&(vk, bit)| {
+        bit == A && matches!(vk, 0x10 | 0xA0 | 0xA1) && !reserved(vk) && key_held(keys, vk)
+    });
+    let forward = u8::from(shift && !confirm) as f32;
+    let back = u8::from(lean_held(0x11, 0xA2, 0xA3)) as f32;
+    (if confirm { A } else { 0 }, forward - back)
+}
+
 const LT: u32 = 1 << 14;
 const RT: u32 = 1 << 15;
 
@@ -2184,15 +2209,9 @@ fn eval_pad(
             left_trigger = lt;
             right_trigger = rt;
         }
-        // A side-specific horn or handbrake consumes just that side. A
-        // generic Shift/Ctrl binding consumes both physical keys.
-        let lean_held = |generic, left, right| {
-            !driving_key(generic)
-                && [left, right].into_iter().any(|vk| !driving_key(vk) && key_held(keys, vk))
-        };
-        let lean_fwd = u8::from(lean_held(0x10, 0xA0, 0xA1)) as f32;
-        let lean_back = u8::from(lean_held(0x11, 0xA2, 0xA3)) as f32;
-        let lean = lean_fwd - lean_back;
+        let phone = !radial_wheel && !quick_nav_held && crate::native_actions::driving_phone_active();
+        let (confirm, lean) = driving_modifiers(b, keys, phone, driving_key);
+        buttons |= confirm;
         // In Cinematic / scripted vehicle cameras, let W/S also drive left_y when
         // Shift/Ctrl are not held so scripted vehicle minigames keep W/S on Left Stick.
         left_y = if cinematic && lean == 0.0 {
@@ -2306,7 +2325,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
     let swallowed = ignored_buttons() & physical;
     LATCHED.release_unheld(physical);
     let mouse_buttons = physical | LATCHED.take(PAD_PRESS, super::now());
-    let ui_pad = super::menumouse::pad(ui, physical);
+    let mut ui_pad = super::menumouse::pad(ui, physical);
     let now = Instant::now();
     static START: OnceLock<Instant> = OnceLock::new();
     let ms = now.duration_since(*START.get_or_init(|| now)).as_millis() as u64;
@@ -2318,10 +2337,26 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
         _ => key_held(keys, vk),
     };
 
+    let unlocked = USER_UNLOCKED.load(Relaxed);
+    // The phone takes wheel notches as D-pad presses (see `native_actions`).
+    if ui == UiMode::None
+        && !unlocked
+        && b.native_actions.enabled
+        && b.native_actions.wheel_phone_scroll
+        && !larp_gpu::pipeline::holding_input()
+        && let Some(direction) = crate::native_actions::phone_wheel_direction()
+    {
+        ui_pad.buttons |= match direction {
+            PhoneDirection::Left => LEFT,
+            PhoneDirection::Right => RIGHT,
+            PhoneDirection::Up => UP,
+            PhoneDirection::Down => DOWN,
+        };
+    }
+
     // Hold `RightStickMouse` (default Alt) under `NativeAim = 1` to temporarily
     // pause 1:1 camera look and steer the 360-degree Right Stick with the mouse
     // (carjacking, lockpicking, fishing; ignores Alt+Enter / Alt+Tab).
-    let unlocked = USER_UNLOCKED.load(Relaxed);
     let rs_mouse_held = ui == UiMode::None && manual_stick_held(b, unlocked, held);
 
     // The title's look takes the mouse 1:1 in the world; on its menus (or when
@@ -4235,6 +4270,35 @@ mod tests {
         }
         let b = parse("AircraftPitchForward = F9, Num8\nAircraftPitchBack = Num2").unwrap();
         assert_eq!(b.flight.pitch, [vec![0x68], vec![0x62]]);
+    }
+
+    #[test]
+    fn phone_restores_shift_confirm_without_leaning_while_driving() {
+        let b = stock_bindings();
+        for shift in [0xA0, 0xA1] {
+            let keys = [ks(b'W'), ks(shift)];
+            assert_eq!(driving_modifiers(&b, &keys, false, |_| false), (0, 1.0));
+            assert_eq!(driving_modifiers(&b, &keys, true, |_| false), (A, 0.0));
+            assert_eq!(driving_modifiers(&b, &[], true, |_| false), (0, 0.0));
+        }
+        let custom = parse("A = RShift, Enter\n").unwrap();
+        assert_eq!(driving_modifiers(&custom, &[ks(0xA0)], true, |_| false), (0, 1.0));
+        assert_eq!(driving_modifiers(&custom, &[ks(0xA1)], true, |_| false), (A, 0.0));
+        assert_eq!(driving_modifiers(&custom, &[ks(0xA2)], true, |_| false), (0, -1.0));
+        let enter = parse("A = Enter\n").unwrap();
+        assert_eq!(driving_modifiers(&enter, &[ks(0xA0)], true, |_| false), (0, 1.0));
+        // A horn or handbrake on Shift keeps that key, even on the phone.
+        assert_eq!(driving_modifiers(&b, &[ks(0xA0)], true, |vk| vk == 0xA0), (0, 0.0));
+    }
+
+    #[test]
+    fn wheel_phone_scroll_defaults_on_for_old_bindings_and_toggles_independently() {
+        let old = parse("WheelWeaponSwitch = 0\n").unwrap().native_actions;
+        assert!(!old.wheel_weapon_switch && old.wheel_phone_scroll);
+        let off = parse("wheel_phone_scroll = 0\n").unwrap().native_actions;
+        assert!(off.wheel_weapon_switch && !off.wheel_phone_scroll);
+        let on = parse("WheelPhoneScroll = 1\nWheelWeaponSwitch = 0\n").unwrap().native_actions;
+        assert!(!on.wheel_weapon_switch && on.wheel_phone_scroll);
     }
 
     #[test]

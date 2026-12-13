@@ -16,6 +16,7 @@
 //!    - `WheelDown` / `WheelUp` on foot -> `INPUT_NEXT_WEAPON` / `INPUT_PREV_WEAPON`
 //!      (PC-only created mappings via `0x1405630`, anchored to `INPUT_JUMP`)
 //!    - `WheelDown` / `WheelUp` in Weapon Wheel -> `INPUT_HUD_QUICK_SELECT_NEXT/PREV_ITEM`
+//!    - `WheelDown` / `WheelUp` on the phone -> app navigation or vertical scrolling
 //!    - `Headlights` (`H`) -> `INPUT_VEH_HEADLIGHT_NEXT` (tap without ducking)
 //!    - `QuickThrow` (`G`) -> `INPUT_QUICK_THROW_AIM`, `INPUT_DETONATE`, `INPUT_SCOPED_DETONATE`
 //!    - `SwitchShoulder` (`X`) -> `INPUT_SWITCH_SHOULDER`
@@ -79,6 +80,10 @@ const KBM_SET_SOURCE_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x
 
 /// Control system globals (RVAs from image base).
 const SYSTEM_LOCK: usize = 0x0ab7_7b98;
+// Top input contexts for build 1.0.2.1 (larpcity/larp#4575).
+const CONTEXT_TOP: usize = 0x041c_b7a0;
+const CONTEXT_SLOTS: usize = 0x0ab7_8814;
+const CONTEXT_USER: usize = 0x0ab7_a315;
 const CONTROLS_COUNT: usize = 0x0ab7_7bd4;
 const CONTROL_SIZE: usize = 0x160;
 /// Offset of the per-frame control state flags byte inside each `0x160`-byte control entry.
@@ -387,15 +392,112 @@ enum WheelDir {
     Down,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WheelScene {
+    World,
+    PhoneHome,
+    Phone,
+    Blocked,
+}
+
+const PHONE_UI: u32 = joaat("CellphoneUI");
+const PHONE_HOME_UI: u32 = joaat("CellphoneHomeUI");
+const PHONE_CAMERA: u32 = joaat("CellphoneCamera");
+
+fn wheel_scene(contexts: impl Iterator<Item = u32>) -> WheelScene {
+    let mut scene = WheelScene::World;
+    let mut phone_layer = false;
+    for hash in contexts {
+        match hash {
+            // Incoming calls, pause and modal dialogs take precedence over an underlying phone.
+            0x4ee8_38ec | 0x4418_df2d | 0xd60d_9673 => return WheelScene::Blocked,
+            // The generic phone layer can coexist with the home grid. More specific screens win.
+            PHONE_HOME_UI if scene == WheelScene::World => scene = WheelScene::PhoneHome,
+            PHONE_UI => phone_layer = true,
+            PHONE_CAMERA | 0x8887_6a14 | 0x7f93_b6f9 => scene = WheelScene::Phone,
+            h if h == joaat("PhotoMode") || h == joaat("DocumentMenus") => return WheelScene::Blocked,
+            _ => {}
+        }
+    }
+    if phone_layer && scene == WheelScene::World { WheelScene::Phone } else { scene }
+}
+
+/// Read under SYSTEM_LOCK on the verified build's input thread.
+unsafe fn read_input_scene(base: usize) -> WheelScene {
+    let slots = unsafe { ((base + CONTEXT_SLOTS) as *const u32).read_unaligned() };
+    if slots > 0x100 {
+        return WheelScene::Blocked;
+    }
+    let user = u32::from(unsafe { ((base + CONTEXT_USER) as *const u8).read() });
+    let top: unsafe extern "win64" fn(*mut u32, u32, u32) = unsafe { std::mem::transmute(base + CONTEXT_TOP) };
+    wheel_scene((0..slots).map(|slot| {
+        let mut hash = 0;
+        unsafe { top(&mut hash, user, slot) };
+        hash
+    }))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WheelTarget {
+    PhoneHome,
+    Phone,
+    Radial,
+    Cycle,
+}
+
+fn wheel_target(cfg: mnk::NativeActionSettings, scene: WheelScene, radial: bool) -> Option<WheelTarget> {
+    if !cfg.enabled || scene == WheelScene::Blocked {
+        None
+    } else if radial {
+        cfg.wheel_weapon_switch.then_some(WheelTarget::Radial)
+    } else if scene == WheelScene::PhoneHome {
+        cfg.wheel_phone_scroll.then_some(WheelTarget::PhoneHome)
+    } else if scene == WheelScene::Phone {
+        cfg.wheel_phone_scroll.then_some(WheelTarget::Phone)
+    } else {
+        cfg.wheel_weapon_switch.then_some(WheelTarget::Cycle)
+    }
+}
+
+fn wheel_slot(target: WheelTarget, dir: WheelDir) -> Option<usize> {
+    match (target, dir) {
+        // The pad poll turns phone pulses into D-pad presses instead.
+        (WheelTarget::PhoneHome | WheelTarget::Phone, _) => None,
+        (WheelTarget::Radial, WheelDir::Down) => Some(SLOT_WHEEL_NEXT_HUD),
+        (WheelTarget::Radial, WheelDir::Up) => Some(SLOT_WHEEL_PREV_HUD),
+        (WheelTarget::Cycle, WheelDir::Down) => Some(SLOT_WHEEL_NEXT_FOOT),
+        (WheelTarget::Cycle, WheelDir::Up) => Some(SLOT_WHEEL_PREV_FOOT),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PhoneDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
 #[derive(Default)]
 struct WheelPulse {
+    target: Option<WheelTarget>,
+    incoming: i32,
     rest: i32,
     queue: VecDeque<WheelDir>,
     active: Option<(WheelDir, u64)>,
+    active_slot: Option<usize>,
     free_at: u64,
 }
 
 impl WheelPulse {
+    // Keep new window messages separate from the previous scene's queue until the input tick.
+    fn receive(&mut self, delta: i32) {
+        if delta.signum() != self.incoming.signum() {
+            self.incoming = 0;
+        }
+        self.incoming = self.incoming.saturating_add(delta);
+    }
+
     fn scroll(&mut self, delta: i32) {
         if delta == 0 {
             return;
@@ -411,27 +513,62 @@ impl WheelPulse {
         self.rest = self.rest.saturating_add(delta);
         let notches = (self.rest / WHEEL_DELTA).unsigned_abs() as usize;
         self.rest %= WHEEL_DELTA;
-        for _ in 0..notches {
-            if self.queue.len() < WHEEL_QUEUE_MAX {
-                self.queue.push_back(dir);
-            }
+        for _ in 0..notches.min(WHEEL_QUEUE_MAX - self.queue.len()) {
+            self.queue.push_back(dir);
         }
     }
 
     fn clear(&mut self) {
-        self.rest = 0;
-        self.queue.clear();
-        self.active = None;
-        self.free_at = 0;
+        *self = Self::default();
     }
 
-    fn poll_for(&mut self, now_ms: u64, cfg: mnk::NativeActionSettings) -> Option<WheelDir> {
+    fn pending(&self) -> bool {
+        self.incoming != 0 || self.active.is_some() || !self.queue.is_empty()
+    }
+
+    fn route(&mut self, target: Option<WheelTarget>, now: u64) -> Option<usize> {
+        // A queued phone gesture must never turn into a weapon switch on exit.
+        let incoming = std::mem::take(&mut self.incoming);
+        if target.is_none() || self.target != target {
+            self.clear();
+        }
+        self.target = target;
+        let target = target?;
+        self.scroll(incoming);
+        let previous = self.active;
+        let dir = self.poll(now)?;
+        if self.active != previous {
+            // Resolve once per press.
+            self.active_slot = wheel_slot(target, dir);
+        }
+        self.active_slot
+    }
+
+    fn phone_direction(&self, now: u64) -> Option<PhoneDirection> {
+        let (dir, until) = self.active?;
+        if now >= until {
+            return None;
+        }
+        // The phone's own left/right navigation crosses row boundaries.
+        match (self.target?, dir) {
+            (WheelTarget::PhoneHome, WheelDir::Up) => Some(PhoneDirection::Left),
+            (WheelTarget::PhoneHome, WheelDir::Down) => Some(PhoneDirection::Right),
+            (WheelTarget::Phone, WheelDir::Up) => Some(PhoneDirection::Up),
+            (WheelTarget::Phone, WheelDir::Down) => Some(PhoneDirection::Down),
+            _ => None,
+        }
+    }
+
+    fn discard_reserved(&mut self, cfg: mnk::NativeActionSettings) {
         // Forget claimed notches so leaving the pilot seat cannot replay them.
         if cfg.reserve_wheel_up || cfg.reserve_wheel_down {
             let reserved = |dir| match dir {
                 WheelDir::Up => cfg.reserve_wheel_up,
                 WheelDir::Down => cfg.reserve_wheel_down,
             };
+            if (self.incoming > 0 && cfg.reserve_wheel_up) || (self.incoming < 0 && cfg.reserve_wheel_down) {
+                self.incoming = 0;
+            }
             if (self.rest > 0 && cfg.reserve_wheel_up) || (self.rest < 0 && cfg.reserve_wheel_down) {
                 self.rest = 0;
             }
@@ -440,7 +577,6 @@ impl WheelPulse {
             }
             self.queue.retain(|&dir| !reserved(dir));
         }
-        self.poll(now_ms)
     }
 
     fn poll(&mut self, now_ms: u64) -> Option<WheelDir> {
@@ -474,13 +610,26 @@ fn now_ms() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
-/// Records an in-world `WM_MOUSEWHEEL` delta for native weapon / Weapon Wheel cycling.
+/// The pad poll only samples the pulse. The game input tick owns its timing and destination.
+pub(crate) fn phone_wheel_direction() -> Option<PhoneDirection> {
+    wheel_pulse().phone_direction(now_ms())
+}
+
+/// Phone confirmation must work even when the user hasn't scrolled.
+pub(crate) fn driving_phone_active() -> bool {
+    DRIVING_PHONE.load(Ordering::Acquire)
+}
+
+/// Records an in-world `WM_MOUSEWHEEL` delta.
 pub(crate) fn note_wheel(delta: i32) {
     if BASE.load(Ordering::Acquire) == 0 || delta == 0 {
         return;
     }
-    if mnk::native_action_settings().is_some_and(|cfg| cfg.enabled && cfg.wheel_weapon_switch) {
-        wheel_pulse().scroll(delta);
+    if !mnk::user_unlocked()
+        && mnk::native_action_settings()
+            .is_some_and(|cfg| cfg.enabled && (cfg.wheel_weapon_switch || cfg.wheel_phone_scroll))
+    {
+        wheel_pulse().receive(delta);
     }
 }
 
@@ -497,6 +646,7 @@ pub(crate) fn clear_wheel() {
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static KBM_SUBSCRIBED: AtomicBool = AtomicBool::new(false);
+static DRIVING_PHONE: AtomicBool = AtomicBool::new(false);
 static SCRIPT_TRIGGERS: AtomicBool = AtomicBool::new(false);
 static STICK_CONTEXT: AtomicU8 = AtomicU8::new(StickContext::Idle as u8);
 static FRAME_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -726,6 +876,9 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
         let subscribed = KBM_SUBSCRIBED.load(Ordering::Acquire);
         let due_scan = FORCE_RESCAN.swap(false, Ordering::AcqRel) || frame % SCAN_CADENCE == 0;
 
+        let pending = subscribed && cfg.enabled && wheel_pulse().pending();
+        let driving = crate::vehicle::keyboard_driving() && matches!(seat, Seat::Driver | Seat::BoatDriver);
+        let scene;
         // SAFETY: acquires the control system's own lock around control/source-map reads & patches.
         unsafe {
             let lock: extern "win64" fn(usize) = std::mem::transmute(base + LOCK_FN);
@@ -793,6 +946,17 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
             if patch_native {
                 sync_created_mappings(base, &st);
             }
+            // Share the scene read, but never create a wheel event just to update Shift.
+            let current = if (pending || driving) && !st.wanted.is_empty() {
+                read_input_scene(base)
+            } else {
+                WheelScene::Blocked
+            };
+            DRIVING_PHONE.store(
+                driving && matches!(current, WheelScene::PhoneHome | WheelScene::Phone),
+                Ordering::Release,
+            );
+            scene = pending.then_some(current);
             drop(st);
             unlock(base + SYSTEM_LOCK);
         }
@@ -804,7 +968,9 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
                 cfg
             };
             // SAFETY: verified `KBM_SET_SOURCE` & `KBM_DEVICE` on input-update thread.
-            unsafe { feed_slots(base, cfg, in_world, vehicle_aim_seat.is_some()) };
+            unsafe { feed_slots(base, cfg, in_world, vehicle_aim_seat.is_some(), scene) };
+        } else {
+            clear_wheel();
         }
     });
 }
@@ -1734,7 +1900,13 @@ fn vk_down(vk: u8) -> bool {
     }
 }
 
-unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings, in_world: bool, vehicle_seated: bool) {
+unsafe fn feed_slots(
+    base: usize,
+    cfg: mnk::NativeActionSettings,
+    in_world: bool,
+    vehicle_seated: bool,
+    scene: Option<WheelScene>,
+) {
     let in_world = in_world
         && cfg.enabled
         && our_window_in_front()
@@ -1744,10 +1916,15 @@ unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings, in_world: bool
     let radial = in_world && crate::mouselook::radial_wheel_active();
     let cinematic = in_world && crate::vehicle::is_cinematic_camera_active();
 
-    let wheel_dir = if in_world && cfg.wheel_weapon_switch && !unlocked {
-        wheel_pulse().poll_for(now_ms(), cfg)
+    let wheel_press = if !in_world || unlocked {
+        clear_wheel();
+        None
+    } else if let Some(scene) = scene {
+        let mut pulse = wheel_pulse();
+        pulse.discard_reserved(cfg);
+        pulse.route(wheel_target(cfg, scene, radial), now_ms())
     } else {
-        wheel_pulse().clear();
+        // Input arriving after the context snapshot belongs to the next tick.
         None
     };
 
@@ -1766,11 +1943,12 @@ unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings, in_world: bool
         } else {
             vk_down(cfg.vehicle_aim)
         };
+    let wheel = |slot| wheel_press == Some(slot);
     let desired: [bool; SLOT_COUNT] = [
-        wheel_dir == Some(WheelDir::Down) && !radial, // SLOT_WHEEL_NEXT_FOOT
-        wheel_dir == Some(WheelDir::Up) && !radial,   // SLOT_WHEEL_PREV_FOOT
-        wheel_dir == Some(WheelDir::Down) && radial,  // SLOT_WHEEL_NEXT_HUD
-        wheel_dir == Some(WheelDir::Up) && radial,    // SLOT_WHEEL_PREV_HUD
+        wheel(SLOT_WHEEL_NEXT_FOOT),
+        wheel(SLOT_WHEEL_PREV_FOOT),
+        wheel(SLOT_WHEEL_NEXT_HUD),
+        wheel(SLOT_WHEEL_PREV_HUD),
         in_world && vk_down(cfg.headlights),          // SLOT_HEADLIGHTS
         in_world && vk_down(cfg.quick_throw),         // SLOT_QUICK_THROW
         in_world && vk_down(cfg.switch_shoulder),     // SLOT_SWITCH_SHOULDER
@@ -1904,12 +2082,131 @@ mod tests {
             let mut p = WheelPulse::default();
             p.scroll(2 * delta + delta / 2);
             assert!(p.poll(1000).is_some());
-            assert_eq!(p.poll_for(1001, cfg), None);
+            p.receive(delta);
+            p.discard_reserved(cfg);
+            assert_eq!(p.incoming, 0);
+            assert_eq!(p.poll(1001), None);
             assert_eq!(p.rest, 0);
             assert_eq!(p.poll(1002), None);
             p.scroll(-delta);
-            assert_eq!(p.poll_for(1003, cfg), Some(expected));
+            p.discard_reserved(cfg);
+            assert_eq!(p.poll(1003), Some(expected));
         }
+    }
+
+    #[test]
+    fn wheel_chooses_one_destination_and_respects_independent_settings() {
+        use WheelScene::{Blocked, Phone, PhoneHome, World};
+        let mut cfg = mnk::NativeActionSettings::default();
+        assert_eq!(wheel_target(cfg, World, false), Some(WheelTarget::Cycle));
+        assert_eq!(wheel_target(cfg, Phone, false), Some(WheelTarget::Phone));
+        assert_eq!(wheel_target(cfg, PhoneHome, false), Some(WheelTarget::PhoneHome));
+        assert_eq!(wheel_target(cfg, PhoneHome, true), Some(WheelTarget::Radial));
+        assert_eq!(wheel_target(cfg, Blocked, true), None);
+        cfg.wheel_weapon_switch = false;
+        assert_eq!(wheel_target(cfg, World, true), None);
+        assert_eq!(wheel_target(cfg, World, false), None);
+        assert_eq!(wheel_target(cfg, Phone, false), Some(WheelTarget::Phone));
+        cfg.wheel_weapon_switch = true;
+        cfg.wheel_phone_scroll = false;
+        assert_eq!(wheel_target(cfg, PhoneHome, false), None);
+        assert_eq!(wheel_target(cfg, Phone, false), None);
+        assert_eq!(wheel_target(cfg, World, false), Some(WheelTarget::Cycle));
+        cfg.wheel_phone_scroll = true;
+        cfg.enabled = false;
+        assert_eq!(wheel_target(cfg, Phone, false), None);
+    }
+
+    #[test]
+    fn phone_scenes_send_no_native_wheel_actions() {
+        let cfg = mnk::NativeActionSettings::default();
+        for (scene, radial, expected) in [
+            (WheelScene::World, false, Some(SLOT_WHEEL_NEXT_FOOT)),
+            (WheelScene::World, true, Some(SLOT_WHEEL_NEXT_HUD)),
+            (WheelScene::PhoneHome, false, None),
+            (WheelScene::Phone, false, None),
+            (WheelScene::Blocked, false, None),
+        ] {
+            let mut p = WheelPulse::default();
+            p.receive(-120);
+            assert_eq!(p.route(wheel_target(cfg, scene, radial), 0), expected);
+        }
+    }
+
+    #[test]
+    fn phone_home_is_distinct_from_apps_and_respects_overlays() {
+        use WheelScene::{Phone, PhoneHome};
+        let home = 0xeac5_f72d;
+        let generic = 0x908c_e3b8;
+        assert_eq!(home, PHONE_HOME_UI);
+        assert_eq!(generic, PHONE_UI);
+        assert_eq!(wheel_scene([home, generic].into_iter()), PhoneHome);
+        assert_eq!(wheel_scene([generic, home].into_iter()), PhoneHome);
+        assert_eq!(wheel_scene([home, 0x3086_6295].into_iter()), Phone);
+        assert_eq!(wheel_scene([0x3086_6295, home].into_iter()), Phone);
+        for phone in [generic, home, 0x8887_6a14, 0x3086_6295, 0x7f93_b6f9] {
+            assert_eq!(wheel_scene([0, phone].into_iter()), if phone == home { PhoneHome } else { Phone });
+            assert_eq!(wheel_scene([phone, 0x4ee8_38ec].into_iter()), WheelScene::Blocked);
+            assert_eq!(wheel_scene([joaat("PhotoMode"), phone].into_iter()), WheelScene::Blocked);
+        }
+        assert_eq!(wheel_scene([0, 1].into_iter()), WheelScene::World);
+    }
+
+    #[test]
+    fn phone_home_scrolls_horizontally_and_drops_backlog_on_app_transitions() {
+        let home = Some(WheelTarget::PhoneHome);
+        let app = Some(WheelTarget::Phone);
+        let mut p = WheelPulse::default();
+        p.receive(-360);
+        assert_eq!(p.route(home, 0), None);
+        assert_eq!(p.phone_direction(0), Some(PhoneDirection::Right));
+        assert_eq!(p.phone_direction(100), None);
+        assert_eq!(p.route(app, 110), None);
+        assert!(!p.pending());
+        p.receive(240);
+        assert_eq!(p.route(app, 160), None);
+        assert_eq!(p.phone_direction(160), Some(PhoneDirection::Up));
+        p.receive(120);
+        assert_eq!(p.route(home, 170), None);
+        assert_eq!(p.phone_direction(170), Some(PhoneDirection::Left));
+        assert_eq!(p.route(home, 330), None);
+        assert!(!p.pending());
+    }
+
+    #[test]
+    fn leaving_the_phone_never_replays_notches_as_weapon_switches() {
+        let mut p = WheelPulse::default();
+        let phone = Some(WheelTarget::Phone);
+        p.receive(60);
+        assert_eq!(p.route(phone, 0), None);
+        assert_eq!(p.phone_direction(0), None);
+        p.receive(60);
+        assert_eq!(p.route(phone, 5), None);
+        assert_eq!(p.phone_direction(104), Some(PhoneDirection::Up));
+        assert_eq!(p.phone_direction(105), None);
+        p.receive(-240);
+        assert_eq!(p.route(phone, 165), None);
+        assert_eq!(p.phone_direction(165), Some(PhoneDirection::Down));
+        assert_eq!(p.route(Some(WheelTarget::Cycle), 166), None);
+        assert_eq!(p.phone_direction(166), None);
+        assert!(!p.pending());
+        p.receive(120);
+        assert_eq!(p.route(Some(WheelTarget::Cycle), 300), Some(SLOT_WHEEL_PREV_FOOT));
+        assert_eq!(p.route(None, 310), None);
+        assert!(!p.pending());
+    }
+
+    #[test]
+    fn fractional_scroll_does_not_cross_scenes() {
+        let mut p = WheelPulse::default();
+        p.receive(80);
+        assert_eq!(p.route(Some(WheelTarget::Phone), 0), None);
+        assert!(!p.pending());
+        p.receive(40);
+        assert_eq!(p.route(Some(WheelTarget::Cycle), 500), None);
+        p.receive(-120);
+        assert_eq!(p.route(Some(WheelTarget::Phone), 610), None);
+        assert_eq!(p.phone_direction(610), Some(PhoneDirection::Down));
     }
 
     #[test]
