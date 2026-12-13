@@ -232,6 +232,10 @@ pub fn run(
     // USB haptics (ported from larpcity/larp #1525/#1380/#1672): hooks into
     // the title before it runs, and their release when `run` returns.
     larp_hle::modules::gameinput::install_dualsense_triggers();
+    // Address space below 4 GiB held back for the title's own 32-bit
+    // allocations, before the host D3D12 device (AMD's driver can use up the
+    // low 4 GiB when it is created) exists.
+    larp_hle::modules::xmem::reserve_low4g_cushion();
     struct PadReleaseGuard;
     impl Drop for PadReleaseGuard {
         fn drop(&mut self) {

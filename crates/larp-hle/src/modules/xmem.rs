@@ -85,6 +85,73 @@ const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// windows-sys' memory module).
 const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
 
+/// Address space below 4 GiB held back until the title needs it. Some host
+/// graphics drivers (AMD's `amdxc64.dll`) can use up the low 4 GiB while the
+/// D3D12 device is created, before the title's own `ADDRESS_32BIT`
+/// `XMemVirtualAlloc` (its descriptor heap) runs; that request then fails and
+/// the title asserts with `STATUS_NO_MEMORY`.
+static LOW4G_CUSHION: Mutex<Option<usize>> = Mutex::new(None);
+
+/// Reserves, without committing anything, 512 MiB (else 384, else 256) below
+/// 4 GiB. Call it before the host D3D12 device is created. A 32-bit
+/// `XMemVirtualAlloc` that fails frees it and tries again.
+pub fn reserve_low4g_cushion() {
+    let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_some() {
+        return;
+    }
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: std::ptr::null_mut(),
+        HighestEndingAddress: u32::MAX as usize as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    for mb in [512usize, 384, 256] {
+        // SAFETY: reserves address space only (nothing committed); the
+        // parameter points at `requirements`, which outlives the call.
+        let at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                mb * MIB,
+                MEM_RESERVE,
+                PAGE_NOACCESS,
+                &mut parameter,
+                1,
+            )
+        };
+        if !at.is_null() {
+            *slot = Some(at as usize);
+            tracing::info!(
+                at = format_args!("{at:p}"),
+                size_mb = mb,
+                "xmem: reserved low-4GiB cushion for 32-bit title allocations"
+            );
+            return;
+        }
+    }
+    tracing::warn!("xmem: no low-4GiB cushion could be reserved");
+}
+
+/// Frees the cushion so a 32-bit allocation can take its place: whether
+/// there was one to free.
+fn release_low4g_cushion() -> bool {
+    let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(at) = slot.take() else {
+        return false;
+    };
+    // SAFETY: the address `VirtualAlloc2(.., MEM_RESERVE, ..)` returned in
+    // `reserve_low4g_cushion`, released once.
+    unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
+    tracing::info!(
+        at = format_args!("{at:#x}"),
+        "xmem: released low-4GiB cushion for 32-bit title allocation"
+    );
+    true
+}
+
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
 /// title's big pools would otherwise crowd out) up to 46 down to 40 bits
@@ -163,7 +230,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let mut at = unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -178,6 +245,20 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+    if at.is_null() && constrained && flags & ADDRESS_32BIT != 0 && release_low4g_cushion() {
+        // SAFETY: the same arguments, now that the low-4GiB cushion is free.
+        at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                base,
+                size,
+                kind,
+                protect,
+                &mut parameter,
+                1,
+            )
+        };
+    }
     if base.is_null() {
         tracing::debug!(
             size,
@@ -1728,5 +1809,18 @@ mod default_allocator_tests {
     fn an_allocation_whose_registration_fails_is_null() {
         let block = alloc_default(1000, 0, |_, _| false);
         assert!(block.is_null());
+    }
+
+    #[test]
+    fn the_low_4gib_cushion_is_taken_once_and_given_back_once() {
+        reserve_low4g_cushion();
+        let at = LOW4G_CUSHION.lock().unwrap().expect("a cushion below 4 GiB");
+        assert!(at as u64 + (256 * MIB) as u64 <= 1 << 32, "{at:#x}");
+        // A second call keeps the one it has.
+        reserve_low4g_cushion();
+        assert_eq!(LOW4G_CUSHION.lock().unwrap().unwrap(), at);
+        assert!(release_low4g_cushion());
+        assert!(!release_low4g_cushion());
+        assert!(LOW4G_CUSHION.lock().unwrap().is_none());
     }
 }
