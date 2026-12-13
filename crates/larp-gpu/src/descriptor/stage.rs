@@ -2849,7 +2849,7 @@ mod tests {
 
         let host = crate::host::host().expect("D3D12 device");
         let views = crate::descriptor::test_view_heap();
-        views.host().expect("shader-visible view heap");
+        views.get().host().expect("shader-visible view heap");
         let heap = heap().unwrap();
         let shifts = heap.shifts.as_deref().expect("raw view shifts");
         let buffer = host.uav_buffer(crate::hostmem::Pool::Bind, 256).unwrap();
