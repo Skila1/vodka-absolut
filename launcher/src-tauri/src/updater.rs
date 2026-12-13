@@ -520,6 +520,51 @@ pub fn begin_close() -> bool {
     CLOSE_GATE.begin_close()
 }
 
+/// Validates `core_exe` and resolves the VODKA install folder for a forward update.
+fn forward_install_dir(current_exe: &Path, core_exe: &Path) -> Result<PathBuf> {
+    if !core_exe.as_os_str().is_empty() {
+        ensure!(
+            core_exe.file_name().is_some_and(|n| {
+                n.eq_ignore_ascii_case("vodka.exe") || n.eq_ignore_ascii_case("larp.exe")
+            }),
+            "Select the VODKA executable (vodka.exe)"
+        );
+        crate::config::validate_path("larpExe", core_exe)?;
+        return core_exe
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+            .map(Path::to_owned)
+            .context("Could not determine VODKA install directory");
+    }
+    current_exe
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+        .map(Path::to_owned)
+        .context("Could not determine VODKA install directory")
+}
+
+/// Picks the launcher binary to restart after installing an update or rollback.
+/// A portable launcher may live outside the selected runner folder; keep
+/// restarting `current_exe` so its portable config, saves, and `.old` cleanup
+/// stay attached on both forward updates and rollbacks.
+fn relaunch_target<'a>(
+    version: Option<&str>,
+    current_exe: &'a Path,
+    install_dir: &Path,
+    canonical_target: &'a Path,
+) -> &'a Path {
+    if version.is_some() {
+        return current_exe;
+    }
+    let current_dir = current_exe.parent().and_then(|p| fs::canonicalize(p).ok());
+    let target_dir = fs::canonicalize(install_dir).ok();
+    if current_dir.is_some() && target_dir.is_some() && current_dir != target_dir {
+        current_exe
+    } else {
+        canonical_target
+    }
+}
+
 /// Resolve the selected tag again. Only the official release hosts determine what to install.
 pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, version: Option<&str>) -> Result<UpdateInfo> {
     let mut info = match version {
@@ -533,17 +578,8 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
     let install_dir = if version.is_some() {
         install::rollback_root(base, &current_exe, core_exe)?
-    } else if !core_exe.as_os_str().is_empty() {
-        core_exe
-            .parent()
-            .map(Path::to_owned)
-            .or_else(|| current_exe.parent().map(Path::to_owned))
-            .context("Could not determine VODKA install directory")?
     } else {
-        current_exe
-            .parent()
-            .map(Path::to_owned)
-            .context("Could not determine VODKA install directory")?
+        forward_install_dir(&current_exe, core_exe)?
     };
 
     let client = http_client(Duration::from_secs(300))?;
@@ -585,7 +621,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         // The configured folder might have changed during a long download.
         install::rollback_root(base, &current_exe, core_exe)?;
     }
-    let (_, installed_vodka_exe) = install::apply(package, &install_dir, Some(&current_exe), |target| {
+    let _ = install::apply(package, &install_dir, Some(&current_exe), |target| {
         emit_progress(
             app,
             "restarting",
@@ -593,22 +629,30 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
             0,
             None,
         );
-        // A portable launcher may live outside the selected runner folder.
-        // Restart the same launcher so its config and saves stay selected.
-        let target = if version.is_some() { current_exe.as_path() } else { target };
-        process::command(target)
-            .spawn()
-            .with_context(|| format!("Relaunching {}", target.display()))?;
+        // Migrate a legacy `larp.exe` runner path before spawning the replacement
+        // launcher so the exiting process never races `launcher-config.json`
+        // against the newly started process; restore if spawn fails.
+        let mut previous_cfg = None;
+        if version.is_none()
+            && install_dir.join("vodka.exe").is_file()
+            && let Ok(mut cfg) = Config::load(base)
+        {
+            let before = cfg.clone();
+            if crate::config::migrate_core_exe(&mut cfg.paths, Some(&install_dir))
+                && cfg.save(base).is_ok()
+            {
+                previous_cfg = Some(before);
+            }
+        }
+        let target = relaunch_target(version, &current_exe, &install_dir, target);
+        if let Err(error) = process::command(target).spawn() {
+            if let Some(before) = previous_cfg {
+                let _ = before.save(base);
+            }
+            return Err(error).with_context(|| format!("Relaunching {}", target.display()));
+        }
         Ok(())
     })?;
-    // Only a successful forward update may migrate a legacy runner.
-    if version.is_none() && installed_vodka_exe {
-        if let Ok(mut cfg) = Config::load(base)
-            && crate::config::migrate_core_exe(&mut cfg.paths, Some(&install_dir))
-        {
-            let _ = cfg.save(base);
-        }
-    }
     drop(transaction);
     app.exit(0);
     Ok(info)
@@ -898,6 +942,58 @@ mod tests {
         ));
         assert!(!allowed_update_url("https://git.gtahub.st.evil.example/x.zip"));
         assert!(!allowed_update_url("https://evil.example.com/vodka-win64.zip"));
+    }
+
+    #[test]
+    fn forward_install_dir_rejects_directories_unrelated_files_and_bare_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let current_exe = dir.path().join("vodka-launcher.exe");
+        fs::write(&current_exe, b"launcher").unwrap();
+
+        // A folder path (missing \vodka.exe) must be rejected instead of resolving to its parent.
+        assert!(forward_install_dir(&current_exe, dir.path()).is_err());
+
+        // An unrelated executable name must be rejected.
+        let game_exe = dir.path().join("game_scarlett_master.exe");
+        fs::write(&game_exe, b"game").unwrap();
+        assert!(forward_install_dir(&current_exe, &game_exe).is_err());
+
+        // A bare relative filename ("vodka.exe") must be rejected instead of resolving to "".
+        assert!(forward_install_dir(&current_exe, Path::new("vodka.exe")).is_err());
+
+        // A valid vodka.exe resolves to its directory, and empty core_exe falls back to current_exe's directory.
+        let vodka_exe = dir.path().join("vodka.exe");
+        fs::write(&vodka_exe, b"vodka").unwrap();
+        assert_eq!(forward_install_dir(&current_exe, &vodka_exe).unwrap(), dir.path());
+        assert_eq!(forward_install_dir(&current_exe, Path::new("")).unwrap(), dir.path());
+    }
+
+    #[test]
+    fn relaunch_target_preserves_portable_launcher_outside_install_dir_on_forward_update() {
+        let portable = tempfile::tempdir().unwrap();
+        let runner = tempfile::tempdir().unwrap();
+        let current_exe = portable.path().join("vodka-launcher.exe");
+        let canonical = runner.path().join("vodka-launcher.exe");
+        fs::write(&current_exe, b"portable").unwrap();
+        fs::write(&canonical, b"runner").unwrap();
+
+        // Different directory -> keep portable current_exe on forward update too.
+        assert_eq!(
+            relaunch_target(None, &current_exe, runner.path(), &canonical),
+            current_exe.as_path()
+        );
+        // Same directory -> use canonical target on forward update.
+        let same_dir_exe = runner.path().join("old-launcher.exe");
+        fs::write(&same_dir_exe, b"same").unwrap();
+        assert_eq!(
+            relaunch_target(None, &same_dir_exe, runner.path(), &canonical),
+            canonical.as_path()
+        );
+        // Rollback always keeps current_exe.
+        assert_eq!(
+            relaunch_target(Some("v0.6.3"), &same_dir_exe, runner.path(), &canonical),
+            same_dir_exe.as_path()
+        );
     }
 
     /// Network: `cargo test -- --ignored mirror_release_is_usable`.

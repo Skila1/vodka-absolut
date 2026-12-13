@@ -182,7 +182,7 @@ fn start_process(
         .operations
         .try_lock()
         .map_err(|_| "Runtime installation is in progress".to_owned())?;
-    let _settings = state.settings_io.lock().unwrap();
+    let _settings = settings_write(&state.settings_io)?;
     reply(state.runner.start(app, &state.base, config, kind, changes))
 }
 
@@ -210,6 +210,7 @@ fn runtime_operation(
         .operations
         .try_lock()
         .map_err(|_| anyhow::anyhow!("An installation is already in progress"))?;
+    let _settings = settings_write(&state.settings_io).map_err(anyhow::Error::msg)?;
     ensure!(
         !state.runner.busy(),
         "Stop the current LARP operation before installing runtimes"
@@ -338,7 +339,7 @@ fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) 
         .operations
         .try_lock()
         .map_err(|_| "Another launcher operation is in progress".to_owned())?;
-    let _settings = state.settings_io.lock().unwrap();
+    let _settings = settings_write(&state.settings_io)?;
     if state.runner.busy() {
         return Err("Stop the current operation before importing saves.".into());
     }
@@ -374,6 +375,7 @@ fn list_mods(config: Config) -> mods::ModList {
 fn change_mod<T>(state: &Launcher, change: impl FnOnce() -> Result<T>) -> Reply<T> {
     let _operation = state.operations.try_lock()
         .map_err(|_| "Another launcher operation is in progress".to_owned())?;
+    let _settings = settings_write(&state.settings_io)?;
     if state.runner.busy() {
         return Err("Stop the current operation before changing mods.".into());
     }
