@@ -476,11 +476,20 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     }
     let planning = Instant::now();
     let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
+    // Summaries must see the bindless refreshes: they can overlap earlier
+    // lists' writes and make an otherwise valid-looking cut unsafe.
+    let prepared_heap = crate::draw::heap_pass_before_submit(lists.iter().flat_map(|&l| crate::list::host_lists_of(l)));
     let plan = plan_with(lists, threshold);
     add(PLAN_US, planning.elapsed().as_micros() as u64);
     let groups = plan.bounds.len() - 1;
     if groups == 1 {
-        return false;
+        if prepared_heap {
+            // Keep the lock through the send, so another queue cannot run
+            // a consuming list ahead of the one with the heap refreshes.
+            let (taken, order) = crate::list::detach(lists);
+            drop(host.execute_late_group(taken, order, queue, [0; 2], submitted));
+        }
+        return prepared_heap;
     }
     let _clear = Clear;
     if m == REPORT {

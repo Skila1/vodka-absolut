@@ -331,21 +331,21 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     let heaps = [crate::descriptor::test_view_heap(), crate::descriptor::test_view_heap()];
     let mut state = Box::<State>::default();
     for heap in &heaps {
-        state.set_heaps(&[std::ptr::from_ref(heap.as_ref()).cast()]);
-        let host = heap.host().unwrap();
+        state.set_heaps(&[std::ptr::from_ref(heap.get()).cast()]);
+        let host = heap.get().host().unwrap();
         assert_eq!(state.heap_buffers(&list), host.strides_gpu());
     }
     for heap in &heaps {
-        assert!(list.kept_for_test(heap.host().unwrap().strides_buffer().unwrap()));
+        assert!(list.kept_for_test(heap.get().host().unwrap().strides_buffer().unwrap()));
     }
     list.close();
     list.release();
     for heap in &heaps {
-        assert!(!list.kept_for_test(heap.host().unwrap().strides_buffer().unwrap()));
+        assert!(!list.kept_for_test(heap.get().host().unwrap().strides_buffer().unwrap()));
     }
     let host_pointers: Vec<usize> = heaps
         .iter()
-        .map(|heap| std::ptr::from_ref(heap.host().unwrap()) as usize)
+        .map(|heap| std::ptr::from_ref(heap.get().host().unwrap()) as usize)
         .collect();
     {
         let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2122,6 +2122,65 @@ pub(crate) fn input_report(frames: f64) {
         n(1)
     );
 }
+
+/// The buffer-view pass runs once per frame, not once per consuming list.
+/// Publish the stamp only when all views and refresh requests are ready (#5504).
+struct HeapPass {
+    stamp: u64,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+static HEAP_PASS_FRAME: AtomicU64 = AtomicU64::new(0);
+
+impl HeapPass {
+    fn begin(frame: u64) -> Option<Self> {
+        static PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let stamp = frame.saturating_add(1);
+        if HEAP_PASS_FRAME.load(Ordering::Acquire) >= stamp {
+            return None;
+        }
+        let guard = PASS.lock().unwrap_or_else(|e| e.into_inner());
+        (HEAP_PASS_FRAME.load(Ordering::Relaxed) < stamp).then_some(Self { stamp, _lock: guard })
+    }
+
+    fn finish(self) {
+        HEAP_PASS_FRAME.store(self.stamp, Ordering::Release);
+    }
+}
+
+fn heap_pass_on_submit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("LARP_HEAP_PASS_ON_SUBMIT").unwrap_or_default();
+        let on = !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off");
+        tracing::info!(when = if on { "submit" } else { "recording" }, "bindless buffer-view pass (LARP_HEAP_PASS_ON_SUBMIT)");
+        on
+    })
+}
+
+/// Prepare the first consuming list in execution order, not recording order.
+/// The caller holds the host submission lock. Run before planning dependencies
+/// so the new ranges go through the ordinary refresh and queue-ordering paths.
+pub(crate) fn heap_pass_before_submit<'a>(lists: impl IntoIterator<Item = &'a HostList>) -> bool {
+    if !heap_pass_on_submit() {
+        return false;
+    }
+    let Some(pass) = HeapPass::begin(crate::frame::current()) else {
+        return false;
+    };
+    for list in lists {
+        if list.has_gpu_work()
+            && let Some((heap, at)) = list.take_heap_buffers()
+            && let Some(host) = heap.get().host()
+        {
+            State::heap_pass(heap.get(), host, list, Some(at));
+            pass.finish();
+            return true;
+        }
+    }
+    false
+}
+
 /// Passes over the view heap's buffer views for shaders that pick them by
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
@@ -4622,14 +4681,15 @@ impl State {
     /// For a shader that picks buffers from the view heap by an index it
     /// computes (SM 6.6 dynamic resources): the GPU address of the heap's
     /// table of element strides, with every buffer view of the heap given
-    /// its host slot and its memory brought up to date when `list` is
-    /// submitted. Tables tell us which views a draw reads; nothing tells
-    /// us which of the heap's a computed index names, so all of them are
-    /// made ready, once per list.
+    /// its host slot and its memory brought up to date before the first
+    /// consuming submission of the frame. Tables tell us which views a
+    /// draw reads; nothing tells us which of the heap's a computed index
+    /// names, so the pass covers all of them.
     /// shortcut: the buffers are read, not written: what such a shader
     /// writes through a picked unordered access view stays in the host
-    /// copy. A list refreshes them where it first runs such a shader;
-    /// title writes recorded later in the same list are not seen.
+    /// copy. The pass queues its refreshes at the first use in the list;
+    /// later title copies in that list and changes after the first consuming
+    /// submission are subject to the same once-a-frame rule as before.
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
         let _zone = larp_tracy::zone_fine!("draw: heap buffer views pass");
         let heap = self
@@ -4645,8 +4705,9 @@ impl State {
             return Some(gpu);
         }
         self.heap_tables[0] = asked;
-        // The sweep is once per list, but every bound table must live until
-        // execution, including a second heap bound after the first sweep.
+        // The buffer-view pass is attached at the first use on this list,
+        // but every bound table must live until execution, including a
+        // second heap bound after the first use.
         if let Some(buffer) = host.strides_buffer() {
             list.keep(buffer);
         }
@@ -4655,38 +4716,24 @@ impl State {
         if !list.first_use(ONCE) {
             return Some(gpu);
         }
-        // The pass itself once per frame: per list it ran up to 51 times a
-        // frame over 81,000 views and 4,100 host copies, 18 s of every
-        // frame.
-        // shortcut: what the title writes into such buffers between lists
-        // of one frame is seen a frame late.
-        // Publish the frame stamp only after all descriptor updates and refresh
-        // requests are recorded so concurrent list recorders on the same frame
-        // never skip the pass before refreshes are queued (larp #5504).
-        struct HeapPass<'a> {
-            completed: &'a AtomicU64,
-            stamp: u64,
-            _lock: std::sync::MutexGuard<'a, ()>,
+        if heap_pass_on_submit() {
+            // Slot writes and copy changes can arrive after recording; the
+            // same incremental pass will see them when this work is sent.
+            list.note_heap_buffers(heap);
+        } else if let Some(pass) = HeapPass::begin(crate::frame::current()) {
+            Self::heap_pass(heap, host, list, None);
+            pass.finish();
         }
-        impl<'a> HeapPass<'a> {
-            fn begin(completed: &'a AtomicU64, lock: &'a std::sync::Mutex<()>, frame: u64) -> Option<Self> {
-                let stamp = frame.saturating_add(1);
-                if completed.load(Ordering::Acquire) >= stamp {
-                    return None;
-                }
-                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
-            }
-            fn finish(self) {
-                self.completed.store(self.stamp, Ordering::Release);
-            }
-        }
-        static FRAME: AtomicU64 = AtomicU64::new(0);
-        static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let frame = crate::frame::current();
-        let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
-            return Some(gpu);
-        };
+        Some(gpu)
+    }
+
+    fn heap_pass(
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        list: &HostList,
+        at: Option<usize>,
+    ) {
+        let _zone = larp_tracy::zone_fine!("draw: prepare heap buffer views");
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -4873,7 +4920,7 @@ impl State {
             cfg!(feature = "diagnostics") || shadow.fed() || shadow.has_uploaded()
         };
         let mut held_fallback = false;
-        list.defer_refresh_batch(|batch| {
+        list.defer_refresh_batch(at, |batch| {
             for (shadow, from, to) in spans.iter() {
                 if shadow.only_held() {
                     if needs_owned_use(shadow) {
@@ -4894,7 +4941,6 @@ impl State {
                 }
             }
         }
-        pass.finish();
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
@@ -4914,7 +4960,6 @@ impl State {
                 "buffer views picked by index: those of the heap made ready"
             );
         }
-        Some(gpu)
     }
 
     /// For the frame listing, after a dropped dispatch's line: its group

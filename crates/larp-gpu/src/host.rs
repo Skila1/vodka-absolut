@@ -4309,8 +4309,11 @@ enum Step {
 /// the upload buffers its GPU commands read, kept until the list is reset.
 #[derive(Default)]
 struct Deferred {
-    /// Destination, source, bytes.
+    /// Work for submission time, in recorded order.
     copies: Vec<Step>,
+    /// Title heap used by an index-based shader, and the position among `copies`
+    /// where its first use was recorded. Travels with a detached host list.
+    heap_buffers: Option<(crate::descriptor::HeapRef, usize)>,
     uploads: Vec<ID3D12Resource>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
@@ -4384,6 +4387,7 @@ struct Deferred {
 pub(crate) struct DeferredRefreshBatch<'a> {
     deferred: &'a mut Deferred,
     held_lately: &'a [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    dedup_refreshes: bool,
 }
 
 impl DeferredRefreshBatch<'_> {
@@ -4392,7 +4396,7 @@ impl DeferredRefreshBatch<'_> {
         let len = len.min(shadow.left(address)) as usize;
         let address = address as usize;
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if self.deferred.refreshed.insert(key) {
+        if !self.dedup_refreshes || self.deferred.refreshed.insert(key) {
             self.deferred.copies.push(Step::Refresh(shadow.clone(), address, len, ask));
         }
     }
@@ -4441,6 +4445,7 @@ impl Deferred {
     fn clear(&mut self) {
         let Deferred {
             copies,
+            heap_buffers,
             uploads,
             upload_bytes,
             kept,
@@ -4468,6 +4473,7 @@ impl Deferred {
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
         copies.reuse();
+        *heap_buffers = None;
         uploads.reuse();
         *upload_bytes = 0;
         kept.reuse();
@@ -10639,7 +10645,8 @@ impl Host {
     }
 
     /// Split title submissions keep the submission lock across the groups
-    /// so other queues cannot insert work between their sends.
+    /// so other queues cannot insert work between their sends. The splitter
+    /// has already prepared the heap pass when it supplies the lock.
     fn execute_late_group<'a>(
         &'a self,
         lists: Vec<crate::list::Detached>,
@@ -10843,10 +10850,14 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
+        let prepare_heap = !own && submitted.is_none();
         let mut submitted = submitted.unwrap_or_else(|| self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
         let locked = std::time::Instant::now();
         crate::cardmem::placeline::mover();
         crate::submitzones::to(crate::submitzones::Place::Plan);
+        if prepare_heap {
+            crate::draw::heap_pass_before_submit(runs.iter().copied());
+        }
         let was_working = working(true);
         submitting(1, runs.len());
         // Flights in the air ([`late`]): a submission that is waited for
@@ -13071,11 +13082,34 @@ impl HostList {
         }
     }
 
-    /// Runs `f` with a [`DeferredRefreshBatch`] holding `self`'s deferred lock once.
-    pub(crate) fn defer_refresh_batch(&self, f: impl FnOnce(&mut DeferredRefreshBatch<'_>)) {
+    pub(crate) fn note_heap_buffers(&self, heap: &crate::descriptor::Heap) {
         let mut deferred = self.deferred();
-        let mut batch = DeferredRefreshBatch { deferred: &mut deferred, held_lately: &self.held_lately };
+        debug_assert!(deferred.heap_buffers.is_none());
+        deferred.heap_buffers = Some((crate::descriptor::HeapRef::retain(heap), deferred.copies.len()));
+    }
+
+    pub(crate) fn take_heap_buffers(&self) -> Option<(crate::descriptor::HeapRef, usize)> {
+        self.deferred().heap_buffers.take()
+    }
+
+    /// Adds a batch under one deferred lock. At submission, insert the steps
+    /// at the recorded first use, not after subsequent title copies or writes.
+    pub(crate) fn defer_refresh_batch(&self, at: Option<usize>, f: impl FnOnce(&mut DeferredRefreshBatch<'_>)) {
+        let mut deferred = self.deferred();
+        let end = deferred.copies.len();
+        let mut batch = DeferredRefreshBatch {
+            deferred: &mut deferred,
+            held_lately: &self.held_lately,
+            // The dedup set reflects the end of recording, not the insertion point.
+            dedup_refreshes: at.is_none(),
+        };
         f(&mut batch);
+        if let Some(at) = at {
+            let added = deferred.copies.len() - end;
+            if added != 0 {
+                deferred.copies[at..].rotate_right(added);
+            }
+        }
     }
 
     /// Brings exactly `[address, address + len)` of a buffer's host copy up
@@ -17923,6 +17957,58 @@ fn shadow_sets_disjoint(dirty: &[usize], copy_pairs: &[(usize, usize)]) -> bool 
         let set: FastSet<usize> = dirty.iter().copied().collect();
         copy_pairs.iter().all(|&(src, dst)| !set.contains(&src) && !set.contains(&dst))
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires D3D12; uses a real view heap and host list, no title"]
+fn heap_pass_sees_late_views_on_the_first_submitted_list() {
+    let host = host().unwrap();
+    let heap = crate::descriptor::test_view_heap();
+    let slot = heap.get().handle(0).unwrap();
+    assert!(heap.get().host().unwrap().strides_gpu().is_some());
+    let earlier = host.new_list().unwrap();
+    let first = host.new_list().unwrap();
+    for list in [&earlier, &first] {
+        list.defer_host(|| {});
+        list.note_heap_buffers(heap.get());
+        list.defer_host(|| {});
+        list.note_gpu_work();
+        list.close();
+    }
+
+    // The title writes a structured SRV after both recordings are closed.
+    let memory = crate::resource::Memory::zeroed(256, 64).unwrap();
+    let address = memory.address();
+    crate::shadow::register(address as usize, address, 256);
+    let mut resource = [0u32; 14];
+    resource[0] = 1; // BUFFER
+    resource[4] = 256; // Width
+    let mut desc = [0u32; 16];
+    desc[1] = 1; // SRV_DIMENSION_BUFFER
+    desc[2] = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    desc[4] = 4; // FirstElement
+    desc[6] = 16; // NumElements
+    desc[7] = 4; // StructureByteStride
+    desc[10] = address as u32;
+    desc[11] = (address >> 32) as u32;
+    crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &desc, slot);
+    // Only the recordings now own the title heap.
+    drop(heap);
+
+    {
+        let _submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(crate::draw::heap_pass_before_submit([&first, &earlier]));
+        assert!(matches!(
+            first.deferred().copies.as_slice(),
+            [Step::Host(_), Step::Refresh(_, from, 64, _), Step::Host(_)] if *from == address as usize + 16
+        ));
+        assert_eq!(earlier.deferred().copies.len(), 2);
+        assert!(!crate::draw::heap_pass_before_submit([&earlier]));
+    }
+    first.release();
+    earlier.release();
+    crate::shadow::unregister(address as usize, address);
 }
 
 #[cfg(test)]

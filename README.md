@@ -230,6 +230,17 @@ Optional environment variables for troubleshooting are listed below. Restart the
 
 Scheduling, pipeline retention and long-frame diagnostics incorporate work from [recompdev/Tequila v0.1.0](https://github.com/recompdev/tequila/tree/b1bafc74a939a183e36f98b175cb277c15a50b1f) under the GNU GPL.
 
+## Brief T-poses or stale character poses
+
+The bindless buffer-view pass runs before the first submission that uses it in
+each frame, rather than at command-list recording time. It can then see late
+descriptor writes, releases, and backing-copy changes without a second pass
+(adapted from [larp-rr #18](https://github.com/rickestrickster/larp/pull/18)).
+Set `LARP_HEAP_PASS_ON_SUBMIT=0` before starting VODKA or its launcher to
+compare with the original recording-time behavior. Try the same repeated
+wardrobe changes and the same cutscene with identical settings and warm
+caches. Compare base frame times, without frame generation.
+
 ## Build from source
 
 Install Rust via rustup, Visual Studio Build Tools with the C++ x64 workload and Windows SDK, and an x64 DirectX Shader Compiler. This checkout specifies its Rust toolchain in `rust-toolchain.toml`. Set `DXC` to select a specific compiler. The launcher also needs Node.js 24, pnpm 11 and WebView2. Install NSIS for the Windows installer.
