@@ -11,7 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -78,10 +78,20 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 static LIVE_OVERRIDE_US: AtomicU64 = AtomicU64::new(0);
 static LIVE_OVERRIDE_UNTIL: AtomicU64 = AtomicU64::new(0);
 
+// Series S requests 60 Hz for a configured 40 FPS both at boot and on later
+// display commits (#1023). Keep this separate from the brief #219 override.
+static FORTY_FPS: AtomicBool = AtomicBool::new(false);
+
+/// Remember the configured cap without starting the clock before the title does.
+pub fn configure_fps(fps: Option<u32>) {
+    FORTY_FPS.store(fps == Some(40), Ordering::Relaxed);
+}
+
 /// Applies a live `frame_rate` cap from the layer's F10 settings menu immediately
 /// and shields the clock against the title's stale `SetFrameIntervalX` calls
 /// emitted during the same settings commit (#219).
 pub fn apply_live_fps(fps: Option<u32>) {
+    configure_fps(fps);
     let Some(fps) = fps.filter(|&f| f > 0) else {
         LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
         LIVE_OVERRIDE_UNTIL.store(0, Ordering::Relaxed);
@@ -119,6 +129,7 @@ fn effective_interval_us(asked_us: u32) -> Duration {
         LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
     }
     match asked_us {
+        16_667 if FORTY_FPS.load(Ordering::Relaxed) => Duration::from_micros(25_000),
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     }
@@ -325,6 +336,10 @@ mod tests {
         let saved_frame = FRAME.load(Ordering::Relaxed);
         FRAME.store(100, Ordering::Relaxed);
 
+        configure_fps(Some(40));
+        assert_eq!(effective_interval_us(16_667), Duration::from_micros(25_000));
+        assert_eq!(effective_interval_us(0), SIXTIETH);
+
         // Live 30 -> 60 change: stale 33.333ms from the title during commit is overridden to 16.667ms.
         apply_live_fps(Some(60));
         assert_eq!(effective_interval_us(33_333), Duration::from_micros(16_667));
@@ -335,7 +350,17 @@ mod tests {
         FRAME.store(105, Ordering::Relaxed);
         assert_eq!(effective_interval_us(25_000), Duration::from_micros(25_000));
 
+        // Series S asks for 60 Hz again on a later unrelated settings commit (#1023).
+        apply_live_fps(Some(40));
+        FRAME.store(200, Ordering::Relaxed);
+        assert_eq!(effective_interval_us(16_667), Duration::from_micros(25_000));
+        assert_eq!(effective_interval_us(33_333), Duration::from_micros(33_333));
+        assert_eq!(effective_interval_us(16_667), Duration::from_micros(25_000));
+        apply_live_fps(Some(60));
+        assert_eq!(effective_interval_us(16_667), Duration::from_micros(16_667));
+        apply_live_fps(Some(40));
         apply_live_fps(None);
+        assert_eq!(effective_interval_us(16_667), Duration::from_micros(16_667));
         FRAME.store(saved_frame, Ordering::Relaxed);
     }
 }
