@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use larp_game::settings::{Page, Target, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
-use crate::modules::gameinput::mnk;
+use crate::modules::gameinput::{calibration, mnk};
 use crate::vehicle::AutoCenterMode;
 
 use super::{Pick, State, change, file, state};
@@ -48,7 +48,8 @@ const EFFECT_ROWS: usize = 2;
 
 const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
 const CONTROLS_PAGE: usize = 2;
-const PAGE_COUNT: usize = 3;
+const CALIBRATION_PAGE: usize = 3;
+const PAGE_COUNT: usize = 4;
 
 const AIM_SENS_STEPS: &[f32] = &[
     0.0004, 0.0006, 0.0008, 0.0010, 0.0012, 0.0015, 0.0018, 0.0022, 0.0026, 0.0030, 0.0040, 0.0050,
@@ -133,6 +134,7 @@ pub(super) struct Menu {
     swallow: Option<Instant>,
     /// A line for the next panel (status / feedback note).
     pub(super) note: Option<String>,
+    calibration_refresh: Option<Instant>,
 }
 
 /// The longest a closed menu waits for all to be let go.
@@ -311,11 +313,22 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         _ => {}
     }
     if act != 0 {
+        let prior_page = s.menu.page;
         act_on(s, act);
+        if s.menu.page != prior_page
+            && (s.menu.page == CALIBRATION_PAGE || prior_page == CALIBRATION_PAGE)
+        {
+            s.menu.repeat = None;
+        }
         if s.menu.open {
             show(s);
         }
     } else if fov::mouse(s) {
+        show(s);
+    } else if s.menu.page == CALIBRATION_PAGE
+        && s.menu.calibration_refresh.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(50))
+    {
+        s.menu.calibration_refresh = Some(now);
         show(s);
     }
     true
@@ -324,6 +337,7 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
 fn close(s: &mut State) {
     fov::cancel(s);
     s.menu.slider = None;
+    calibration::set_monitor(false);
     mnk::set_capturing_rebind(false);
     s.menu.open = false;
     s.menu.edit = None;
@@ -561,8 +575,62 @@ fn act_on_controls(s: &mut State, act: u32) {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CalibrationAction {
+    Close,
+    Page(usize),
+    Move(usize),
+    Adjust(i8),
+    Reset,
+    Ignore,
+}
+
+fn calibration_action(at: usize, act: u32) -> CalibrationAction {
+    let reset = calibration::SETTINGS.len();
+    if act & BACK != 0 {
+        CalibrationAction::Close
+    } else if act & PREV_PAGE != 0 {
+        CalibrationAction::Page(CALIBRATION_PAGE - 1)
+    } else if act & NEXT_PAGE != 0 {
+        CalibrationAction::Page(0)
+    } else if act & UP != 0 {
+        CalibrationAction::Move((at + reset) % (reset + 1))
+    } else if act & DOWN != 0 {
+        CalibrationAction::Move((at + 1) % (reset + 1))
+    } else if at < reset && act & LEFT != 0 {
+        CalibrationAction::Adjust(-1)
+    } else if at < reset && act & RIGHT != 0 {
+        CalibrationAction::Adjust(1)
+    } else if at == reset && act & CONFIRM != 0 {
+        CalibrationAction::Reset
+    } else {
+        CalibrationAction::Ignore
+    }
+}
+
+fn act_on_calibration(s: &mut State, act: u32) {
+    let at = s.menu.cursor[CALIBRATION_PAGE];
+    s.menu.note = None;
+    let result = match calibration_action(at, act) {
+        CalibrationAction::Close => return close(s),
+        CalibrationAction::Page(page) => { s.menu.page = page; return; }
+        CalibrationAction::Move(at) => { s.menu.cursor[CALIBRATION_PAGE] = at; return; }
+        CalibrationAction::Adjust(delta) => calibration::adjust(at, delta),
+        CalibrationAction::Reset => calibration::reset(),
+        CalibrationAction::Ignore => return,
+    };
+    s.menu.note = Some(match result {
+        Ok(()) => "Controller calibration saved.".to_owned(),
+        Err(e) => format!("Could not save controller calibration: {e}"),
+    });
+}
+
 fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
+    if page == CALIBRATION_PAGE {
+        act_on_calibration(s, act);
+        return;
+    }
     if page == CONTROLS_PAGE {
         act_on_controls(s, act);
         return;
@@ -695,8 +763,8 @@ fn when_text(when: When) -> (&'static str, Tone) {
 
 fn title_bar(page: usize) -> Row {
     let mut title = vec![span(1, "Settings", Tone::Heading)];
-    let mut column = 42;
-    for (i, name) in ["Picture", "Untested", "Controls"].iter().enumerate() {
+    let mut column = 26;
+    for (i, name) in ["Picture", "Untested", "Controls", "Calibration"].iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let text = if i == page {
             format!("[{name}]")
@@ -887,10 +955,104 @@ fn show_controls(s: &State) {
     overlay::show(Panel { columns: COLUMNS, rows });
 }
 
+fn calibration_panel(
+    at: usize,
+    values: [u8; calibration::SETTINGS.len()],
+    sample: Option<calibration::Sample>,
+    note: Option<&str>,
+) -> Panel {
+    let mut rows = vec![title_bar(CALIBRATION_PAGE), rule()];
+    for (i, (setting, value)) in calibration::SETTINGS.iter().zip(values).enumerate() {
+        let (band, tone) = if i == at { (Band::Selected, Tone::Heading) } else { (Band::Plain, Tone::Text) };
+        rows.push(row(band, vec![
+            span(LABEL_AT, setting.label, tone),
+            span(VALUE_AT, format!("{value}%"), Tone::Value),
+            span(WHEN_AT, format!("0–{}%", setting.max), Tone::Dim),
+        ]));
+    }
+    rows.push(row(
+        if at == calibration::SETTINGS.len() { Band::Selected } else { Band::Plain },
+        vec![span(LABEL_AT, "Reset deadzones to zero", Tone::Text), span(VALUE_AT, "A / Enter", Tone::Value)],
+    ));
+    rows.push(rule());
+    if let Some(reading) = sample {
+        rows.push(row(Band::Plain, vec![
+            span(LABEL_AT, reading.slot.map_or_else(
+                || "PlayStation pad (%)".to_owned(),
+                |slot| format!("Controller {} (%)", slot + 1),
+            ), Tone::Heading),
+            span(24, "Raw", Tone::Heading),
+            span(46, "Corrected", Tone::Heading),
+        ]));
+        for (label, i) in [("Left stick X/Y", 0), ("Right stick X/Y", 2), ("Triggers L/R", 4)] {
+            let pair = |v: [i16; 6]| format!("{:+4} / {:+4}", v[i], v[i + 1]);
+            rows.push(row(Band::Plain, vec![
+                span(LABEL_AT, label, Tone::Text),
+                span(24, pair(reading.raw), Tone::Dim),
+                span(46, pair(reading.corrected), Tone::Value),
+            ]));
+        }
+    } else {
+        rows.push(row(Band::Plain, vec![span(LABEL_AT, "No physical controller detected.", Tone::Dim)]));
+    }
+    rows.push(rule());
+    for line in wrap(note.unwrap_or("Deadzone changes apply immediately and are saved for future releases."), (COLUMNS - 2) as usize) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+    rows.push(row(Band::Plain, vec![
+        span(1, "D-pad/arrows edit   LB/RB or Tab change page   B/Esc or F10 close", Tone::Dim),
+    ]));
+    Panel { columns: COLUMNS, rows }
+}
+
+#[cfg(test)]
+mod calibration_tests {
+    use super::*;
+
+    #[test]
+    fn calibration_menu_navigation_and_reset_are_independent() {
+        assert_eq!(CALIBRATION_PAGE + 1, PAGE_COUNT);
+        assert_eq!(calibration_action(0, UP), CalibrationAction::Move(8));
+        assert_eq!(calibration_action(8, DOWN), CalibrationAction::Move(0));
+        assert_eq!(calibration_action(7, RIGHT), CalibrationAction::Adjust(1));
+        assert_eq!(calibration_action(0, LEFT), CalibrationAction::Adjust(-1));
+        assert_eq!(calibration_action(7, CONFIRM), CalibrationAction::Ignore);
+        assert_eq!(calibration_action(8, CONFIRM), CalibrationAction::Reset);
+        assert_eq!(calibration_action(8, PREV_PAGE), CalibrationAction::Page(CONTROLS_PAGE));
+        assert_eq!(calibration_action(0, NEXT_PAGE), CalibrationAction::Page(0));
+        assert_eq!(calibration_action(0, BACK), CalibrationAction::Close);
+    }
+
+    #[test]
+    fn calibration_menu_renders_all_controls_and_live_physical_readings() {
+        let panel = calibration_panel(4, [1, 2, 3, 4, 5, 6, 7, 8], Some(calibration::Sample {
+            slot: Some(1), raw: [50, -30, 20, -10, 9, 0], corrected: [43, -26, 13, -7, 4, 0],
+        }), None);
+        let text: Vec<_> = panel.rows.iter().flat_map(|row| row.spans.iter().map(|s| s.text.as_str())).collect();
+        for setting in calibration::SETTINGS {
+            assert!(text.contains(&setting.label));
+        }
+        assert!(text.contains(&"5%"));
+        assert!(text.contains(&"Controller 2 (%)"));
+        assert!(text.contains(&"Raw") && text.contains(&"Corrected"));
+        assert!(text.contains(&" +50 /  -30") && text.contains(&" +43 /  -26"));
+        let empty = calibration_panel(0, [0; 8], None, None);
+        assert!(empty.rows.iter().flat_map(|row| &row.spans)
+            .any(|span| span.text == "No physical controller detected."));
+    }
+}
+
 /// The panel for the menu as it stands, shown from the next present.
 fn show(s: &mut State) {
     let page = s.menu.page;
     let mut previous = s.menu.slider.take();
+    calibration::set_monitor(page == CALIBRATION_PAGE);
+    if page == CALIBRATION_PAGE {
+        overlay::show(calibration_panel(
+            s.menu.cursor[page], calibration::values(), calibration::sample(), s.menu.note.as_deref(),
+        ));
+        return;
+    }
     if page == CONTROLS_PAGE {
         show_controls(s);
         return;
