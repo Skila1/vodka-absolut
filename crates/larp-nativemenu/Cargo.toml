@@ -1,0 +1,27 @@
+[package]
+name = "larp-nativemenu"
+description = "The layer's settings as a tab of the title's own settings menu."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+larp-game.workspace = true
+larp-hle.workspace = true
+larp-loader.workspace = true
+tracing.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+# The test that compares the table with an executable given by LARP_TITLE_EXE
+# names the build by its hash, as the layer does.
+blake3.workspace = true
+
+[lints]
+workspace = true

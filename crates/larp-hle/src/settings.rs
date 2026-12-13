@@ -27,7 +27,7 @@ mod menu;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
@@ -58,6 +58,28 @@ struct Opt {
     /// The environment's value, when a variable fixes the option: its text
     /// and the number.
     env: Option<(String, f64)>,
+    /// The number the last apply put into the title's block for it (a field
+    /// of the block whose value is ours): what [`applying`] tells a change
+    /// made in the title's menu from ours by ([`adopt_title_changes`]).
+    put: Option<f64>,
+    /// The number the field had in the block the last apply made current.
+    current: Option<f64>,
+    /// What the title's settings menu's two copies of the block hold for
+    /// the field, as far as the layer knows: read from the copy the menu
+    /// made at its last open ([`title_menu_opened`]), then the value the
+    /// native menu wrote into both copies at its update and acknowledged
+    /// ([`keep_copies_in_step`]); `syncing` is a value being written there
+    /// now (taken, not yet acknowledged). A block the menu's close carries
+    /// back with one of these is no change of the player's ([`applying`]).
+    copies: Option<f64>,
+    syncing: Option<f64>,
+    /// A change of ours went to the manager's set and its next apply makes
+    /// it current: the value is kept for the open menu's copies
+    /// ([`keep_copies_in_step`]).
+    sync: bool,
+    /// The number ([`FILE_REVISION`]) of the change that gave `wanted` its
+    /// value; 0 for the file's at the start.
+    changed: u64,
 }
 
 impl Opt {
@@ -124,12 +146,22 @@ struct State {
     live: bool,
     /// The title's first apply was seen.
     applied: bool,
+    /// Fields changes of ours made current that the open menu's copies do
+    /// not hold yet, one per option ([`keep_copies_in_step`]), and the
+    /// generation the next one gets.
+    to_copies: Vec<Applied>,
+    generation: u64,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
+/// Counts the changes of the file's values ([`revision`]).
+static REVISION: AtomicU64 = AtomicU64::new(0);
+/// A change the title's own settings menu makes to a field of ours is kept
+/// ([`adopt_title_changes`]).
+static ADOPT: AtomicBool = AtomicBool::new(false);
 
 // Whole degrees, with zero reserved for the game's own camera. The camera
 // reads this on its hot path, including during an uncommitted F10 preview.
@@ -410,6 +442,84 @@ fn save_choice(
     Ok(())
 }
 
+/// Numbers the changes of the file's values, taken under the settings' lock
+/// ([`FileChoice`], [`Opt::changed`]).
+static FILE_REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// One option's value for the file, as change `revision` of the file's
+/// values: written the way F10 saves a choice ([`save_choice`]: onto the
+/// file's latest text, nothing else changed). A change of the native menu
+/// or of the title's menu is written after the settings' lock is let go, so
+/// no thread that takes the lock (the title's apply, the native menu's rows)
+/// waits for the disk; such writes can come from different threads in any
+/// order ([`FileChoice::write`]).
+struct FileChoice {
+    path: PathBuf,
+    def: &'static Setting,
+    value: &'static str,
+    revision: u64,
+    /// The file's text to write onto where there is no file on the disk.
+    fallback: String,
+}
+
+impl FileChoice {
+    /// The next change: option `o` to `to`. Under the settings' lock.
+    fn of(s: &State, o: usize, to: Pick) -> FileChoice {
+        let def = s.opts[o].def;
+        FileChoice {
+            path: s.path.clone(),
+            def,
+            value: to.map_or("default", |i| def.choices[i].text),
+            revision: FILE_REVISION.fetch_add(1, Ordering::AcqRel) + 1,
+            fallback: s.file.text(),
+        }
+    }
+
+    /// Writes it onto `file`'s text, which it then holds (F10's way, under
+    /// the settings' lock), or onto `fallback` if `file` is `None`. Returns
+    /// false, writing nothing, when a later change of the same option is in
+    /// the file already: an older value never replaces a newer one. The one
+    /// lock taken is the writer's own, never the settings' (which F10's
+    /// change holds when it comes here).
+    fn write(&self, file: Option<&mut file::File>) -> std::io::Result<bool> {
+        static WRITTEN: Mutex<Vec<(PathBuf, &'static str, u64)>> = Mutex::new(Vec::new());
+        let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let at = written.iter().position(|(path, key, _)| *path == self.path && *key == self.def.key);
+        if at.is_some_and(|i| written[i].2 > self.revision) {
+            return Ok(false);
+        }
+        let mut own;
+        let file = match file {
+            Some(file) => file,
+            None => {
+                own = file::File::parse(&self.fallback);
+                &mut own
+            }
+        };
+        // Where the file is gone, it is written again from the text last
+        // written here, not from `file` or `fallback`: those can lack a
+        // change of another option that was written after they were taken.
+        static LAST: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let had = last.iter().position(|(path, _)| *path == self.path);
+        if let Some(i) = had {
+            if matches!(read_settings(&self.path), Ok(None)) {
+                *file = file::File::parse(&last[i].1);
+            }
+        }
+        save_choice(&self.path, file, self.def, self.value)?;
+        match had {
+            Some(i) => last[i].1 = file.text(),
+            None => last.push((self.path.clone(), file.text())),
+        }
+        match at {
+            Some(i) => written[i].2 = self.revision,
+            None => written.push((self.path.clone(), self.def.key, self.revision)),
+        }
+        Ok(true)
+    }
+}
+
 /// Reads the settings file at `path`, writing it with its defaults first
 /// if there is none, and says in the log what it changes. Call before the
 /// title runs.
@@ -448,6 +558,12 @@ pub fn load(path: PathBuf) {
             queued: None,
             title: None,
             env: env(def),
+            put: None,
+            current: None,
+            copies: None,
+            syncing: None,
+            sync: false,
+            changed: 0,
         })
         .collect();
     for line in file.strays() {
@@ -545,6 +661,8 @@ pub fn load(path: PathBuf) {
         manager: None,
         live: false,
         applied: false,
+        to_copies: Vec::new(),
+        generation: 0,
     });
 }
 
@@ -568,6 +686,497 @@ pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
         .find(|o| o.def.target == Target::ScreenEffect(effect))
         .and_then(Opt::written)
         .is_none_or(|v| v >= 0.5)
+}
+
+/// The file's value of option `o` becomes `to`: written to the file at
+/// once, and given to the title at once or at the next start. `by` names
+/// who asked, for the log (`menu` for F10). F10's way: the file is written
+/// before this returns, under the caller's lock, and nothing changes unless
+/// it was ([`set`] writes it after the lock is let go).
+fn change(s: &mut State, o: usize, to: Pick, by: &str) {
+    let opt = &s.opts[o];
+    if opt.wanted == to {
+        return;
+    }
+    let def = opt.def;
+    let choice = FileChoice::of(s, o, to);
+    // Under the lock no later change of the option can be numbered, so it is
+    // written or it failed.
+    if let Err(e) = choice.write(Some(&mut s.file)) {
+        // The FOV slider previews before confirmation. All other choices
+        // remain unapplied until the save succeeds, so retry stays possible.
+        if def.target == Target::FirstPersonFov {
+            ours(def.target, s.opts[o].written());
+        }
+        s.menu.note = Some("Could not save settings.ini. Check file access and try again.".into());
+        tracing::warn!(path = %s.path.display(), %e, "settings: menu choice not saved");
+        return;
+    }
+    let line = changed(s, o, to, by, choice.revision);
+    println!("{line}; written to {}", s.path.display());
+}
+
+/// Option `o`'s value `to`, written to the file as change `revision`, is
+/// the file's value now: given to the title at once or at the next start.
+/// The log line, but for where it was written.
+fn changed(s: &mut State, o: usize, to: Pick, by: &str, revision: u64) -> String {
+    let opt = &mut s.opts[o];
+    let (was, def) = (opt.text(opt.wanted), opt.def);
+    opt.wanted = to;
+    opt.changed = revision;
+    REVISION.fetch_add(1, Ordering::Release);
+    let when = match opt.when(s.live) {
+        w @ (When::Now | When::Reset) if !def.target.in_block() => {
+            opt.running = to;
+            ours(def.target, to.map(|i| def.choices[i].value));
+            if w == When::Now { "at once, by the layer" } else { "at the title's frame reset, which the layer asks for" }
+                .to_owned()
+        }
+        w @ (When::Now | When::Reset) => {
+            opt.queued = Some(to);
+            QUEUED.store(true, Ordering::Release);
+            if w == When::Now { "at once" } else { "at once, by the title's frame reset" }.to_owned()
+        }
+        When::Start(why) => format!("at the next start ({why})"),
+    };
+    format!("settings       {by}: {} {} -> {}, {when}", def.key, was, opt.text(to))
+}
+
+/// An option as the menus list it, and how it stands in this run
+/// ([`listed`], [`option`]).
+#[derive(Debug, Clone)]
+pub struct Listing {
+    pub def: &'static Setting,
+    /// When a change takes effect in this run (the table's, unless a hook
+    /// this needs is missing).
+    pub when: When,
+    /// The variable that fixes it in this run: a change is refused.
+    pub fixed_by: Option<&'static str>,
+    /// The file's value: one of `def.choices`, or `None`, `default`.
+    pub wanted: Pick,
+    /// The number that value stands for: the choice's, or for `default` the
+    /// layer's own default or the title's value as its first apply showed
+    /// it; `None` where neither is known (yet). The environment's while it
+    /// fixes the option.
+    pub value: Option<f64>,
+    /// The menu's text of the file's value, of `default` and of each choice.
+    pub text: String,
+    pub default_text: String,
+    pub choices: Vec<String>,
+    /// The choices the menus leave out in this run (they cannot be set).
+    pub hidden: Vec<usize>,
+}
+
+/// Why [`set`] did not change an option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetError {
+    /// The settings are not loaded ([`load`]).
+    NotLoaded,
+    /// No option has this key.
+    Unknown,
+    /// The option is in neither the file nor the menus (given at the launch
+    /// alone, or kept in the file only).
+    NotListed,
+    /// A variable fixes it in this run.
+    Fixed(&'static str),
+    /// Not one of its choices, or one the menus leave out in this run.
+    NoChoice,
+    /// The file could not be written (the log says why): nothing changed,
+    /// as with F10.
+    NotWritten,
+    /// A later change of the option (F10's, the title's menu's) came first
+    /// and stands.
+    Replaced,
+}
+
+fn listed_opt(o: &Opt) -> bool {
+    !o.def.at_launch() && !o.def.ini_only()
+}
+
+fn listing(o: &Opt, live: bool) -> Listing {
+    let value = match &o.env {
+        Some((_, v)) => Some(*v),
+        None => match o.wanted {
+            Some(i) => Some(o.def.choices[i].value),
+            None => match o.def.target.layer_default() {
+                Some(text) => parse(o.def, text).flatten().map(|i| o.def.choices[i].value),
+                None => o.title,
+            },
+        },
+    };
+    Listing {
+        def: o.def,
+        when: o.when(live),
+        fixed_by: o.env.as_ref().and(o.def.env),
+        wanted: o.wanted,
+        value,
+        text: o.text(o.wanted),
+        default_text: o.text(None),
+        choices: (0..o.def.choices.len()).map(|i| o.text(Some(i))).collect(),
+        hidden: (0..o.def.choices.len()).filter(|&i| menu::hidden(o.def, i + 1)).collect(),
+    }
+}
+
+/// The options the menus list, in their order (the table's), as they stand
+/// now; empty before [`load`].
+pub fn listed() -> Vec<Listing> {
+    let guard = state();
+    let Some(s) = guard.as_ref() else { return Vec::new() };
+    s.opts.iter().filter(|o| listed_opt(o)).map(|o| listing(o, s.live)).collect()
+}
+
+/// One option the menus list, by its key.
+pub fn option(key: &str) -> Option<Listing> {
+    let guard = state();
+    let s = guard.as_ref()?;
+    s.opts
+        .iter()
+        .find(|o| o.def.key == key && listed_opt(o))
+        .map(|o| listing(o, s.live))
+}
+
+/// Sets the file's value of option `key` to `to` (`None`: `default`) by the
+/// way the F10 menu changes it: checked as the menu checks it, written to
+/// the file (as F10 writes a choice), and given to the title at once or at
+/// the next start, which is returned. `by` names who asked, for the log
+/// line. Unlike F10's change the file is written with the settings' lock
+/// let go; as with F10's, nothing changes unless it was written.
+pub fn set(key: &str, to: Pick, by: &str) -> Result<When, SetError> {
+    let choice = {
+        let mut guard = state();
+        let s = guard.as_mut().ok_or(SetError::NotLoaded)?;
+        let o = s.opts.iter().position(|o| o.def.key == key).ok_or(SetError::Unknown)?;
+        let opt = &s.opts[o];
+        if !listed_opt(opt) {
+            return Err(SetError::NotListed);
+        }
+        if let (Some(_), Some(var)) = (&opt.env, opt.def.env) {
+            return Err(SetError::Fixed(var));
+        }
+        if to.is_some_and(|i| i >= opt.def.choices.len() || menu::hidden(opt.def, i + 1)) {
+            return Err(SetError::NoChoice);
+        }
+        if opt.wanted == to {
+            return Ok(opt.when(s.live));
+        }
+        FileChoice::of(s, o, to)
+    };
+    match choice.write(None) {
+        Ok(true) => {}
+        Ok(false) => return Err(SetError::Replaced),
+        Err(e) => {
+            tracing::warn!(path = %choice.path.display(), %e, "settings: {by}: {key} not saved");
+            return Err(SetError::NotWritten);
+        }
+    }
+    let mut guard = state();
+    let s = guard.as_mut().ok_or(SetError::NotLoaded)?;
+    let o = s
+        .opts
+        .iter()
+        .position(|o| o.def.key == key)
+        .filter(|_| s.path == choice.path)
+        .ok_or(SetError::NotLoaded)?;
+    // A later change of the option was made meanwhile (and written in its
+    // order): it stands.
+    if s.opts[o].changed > choice.revision {
+        return Err(SetError::Replaced);
+    }
+    s.file.set(choice.def.key, choice.value, choice.def.page);
+    let when = s.opts[o].when(s.live);
+    let line = changed(s, o, to, by, choice.revision);
+    drop(guard);
+    println!("{line}; written to {}", choice.path.display());
+    Ok(when)
+}
+
+/// A number that moves at every change of a value of the file, from any
+/// menu or the title's own ([`set`]): a menu showing the values reads them
+/// again when it moves.
+pub fn revision() -> u64 {
+    REVISION.load(Ordering::Acquire)
+}
+
+/// From now on a change the title's own settings menu commits to a field
+/// of the block whose value comes from the file is the file's new value
+/// ([`applying`]), where it would otherwise be put back at the same apply.
+/// Asked by `larp-nativemenu`, which also says when the title's menu opens
+/// ([`title_menu_opened`]).
+pub fn adopt_title_changes() {
+    ADOPT.store(true, Ordering::Release);
+}
+
+/// The title's settings menu opened; `copy` is the copy of the block it
+/// made at its open (the one it puts back when the player discards the
+/// menu's changes; its working copy is made from it). What the menu's copies
+/// hold is taken from it, field by field ([`Opt::copies`]), so a field they
+/// carry back unchanged at the menu's close is taken neither for the
+/// player's change ([`title_changed`]) nor, for an option at `default`, for
+/// the title's own value ([`carried_back`]). The values the copies are to
+/// get ([`keep_copies_in_step`]) start again from what the copy lacks: a
+/// field the current block holds otherwise was made current by an apply
+/// after the menu made its copy (an apply runs on its own thread), so it is
+/// kept for the copies, under the same lock as the copy's values, and not
+/// lost. `None` when the copy cannot be read: the copies are then taken to
+/// hold the current block.
+pub fn title_menu_opened(copy: Option<&[u8]>) {
+    let copy = copy.filter(|c| c.len() >= BLOCK_SIZE);
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    s.to_copies.clear();
+    let keep = ADOPT.load(Ordering::Acquire);
+    for o in &mut s.opts {
+        o.syncing = None;
+        let Target::Field { at, kind } = o.def.target else {
+            o.copies = None;
+            continue;
+        };
+        // SAFETY: a whole block (checked above), the field inside it (the table).
+        o.copies = match copy {
+            Some(c) => Some(unsafe { read(c.as_ptr(), at, kind) }),
+            None => o.current,
+        };
+        if let (true, Some(now), Some(held)) = (keep, o.current, o.copies)
+            && (now - held).abs() > 1e-4
+        {
+            s.generation += 1;
+            s.to_copies.push(Applied::of(o.def.key, at, kind, now, o.number(now), s.generation));
+        }
+    }
+    APPLIED_WAITING.store(!s.to_copies.is_empty(), Ordering::Release);
+}
+
+/// A field of the title's settings block that a change of ours made
+/// current: where it lies in a block and its bytes there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Applied {
+    pub key: &'static str,
+    /// The offset in a block and the field's bytes (`len` of `bytes`).
+    pub at: usize,
+    bytes: [u8; 4],
+    len: usize,
+    /// The number the bytes stand for, and as the menus word it, for the log.
+    value: f64,
+    pub text: String,
+    /// Which change of the option it is (a later one replaces it).
+    generation: u64,
+}
+
+impl Applied {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+
+    /// The field `at` of kind `kind` holding `v`, as [`write`] puts it.
+    fn of(key: &'static str, at: usize, kind: Kind, v: f64, text: String, generation: u64) -> Applied {
+        let mut field = [0u8; 4];
+        // SAFETY: a buffer of four bytes, the field at its start.
+        unsafe { write(field.as_mut_ptr(), 0, kind, v) };
+        Applied {
+            key,
+            at,
+            bytes: field,
+            len: match kind {
+                Kind::Bool => 1,
+                Kind::U32 | Kind::I32 | Kind::F32 => 4,
+            },
+            value: v,
+            text,
+            generation,
+        }
+    }
+}
+
+/// `State::to_copies` has entries: the one thing a menu update reads while
+/// none waits.
+static APPLIED_WAITING: AtomicBool = AtomicBool::new(false);
+
+/// Keeps `a` for the menu's copies, replacing an earlier value of the same
+/// option.
+fn keep_applied(s: &mut State, mut a: Applied) {
+    s.generation += 1;
+    a.generation = s.generation;
+    s.to_copies.retain(|b| b.key != a.key);
+    s.to_copies.push(a);
+    APPLIED_WAITING.store(true, Ordering::Release);
+}
+
+/// The fields changes of ours made current that the open menu's copies do
+/// not hold yet, one per option (the latest): taken to be written there,
+/// each option's value `syncing` until [`acknowledge`] says it was.
+fn take_applied() -> Vec<Applied> {
+    if !APPLIED_WAITING.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return Vec::new() };
+    let taken = std::mem::take(&mut s.to_copies);
+    APPLIED_WAITING.store(false, Ordering::Release);
+    for a in &taken {
+        if let Some(o) = s.opts.iter_mut().find(|o| o.def.key == a.key) {
+            o.syncing = Some(a.value);
+        }
+    }
+    taken
+}
+
+/// The values `taken` are in the menu's copies now.
+fn acknowledge(taken: &[Applied]) {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    for a in taken {
+        if let Some(o) = s.opts.iter_mut().find(|o| o.def.key == a.key) {
+            o.copies = Some(a.value);
+            o.syncing = None;
+        }
+    }
+}
+
+/// Writes one field of a settings block at its own width (a byte, or four
+/// bytes as one store where they are aligned for it), so a thread of the
+/// title reading the field meanwhile sees the old value or the new one.
+///
+/// # Safety
+/// `at` is a writable field of `bytes.len()` (1 or 4) bytes.
+unsafe fn store_field(at: *mut u8, bytes: &[u8]) {
+    use std::sync::atomic::{AtomicU8, AtomicU32};
+    // SAFETY: by the caller; the atomics need only their alignment, checked.
+    unsafe {
+        if bytes.len() == 4 && at.align_offset(4) == 0 {
+            let v = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            AtomicU32::from_ptr(at.cast::<u32>()).store(v, Ordering::Relaxed);
+        } else {
+            for (i, &b) in bytes.iter().enumerate() {
+                AtomicU8::from_ptr(at.add(i)).store(b, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Whether [`keep_copies_in_step`] has anything to write (a load, no lock:
+/// for a caller that checks the copies before it asks).
+pub fn copies_waiting() -> bool {
+    APPLIED_WAITING.load(Ordering::Acquire)
+}
+
+/// While the title's settings menu is open, at its update: the values
+/// changes of ours made current since it opened (on the native rows, in
+/// F10, F7) into each of `copies`, the menu's copies of the block (its
+/// working copy, which its close compares with the current block and
+/// commits, and the copy its discard puts back), so neither carries an
+/// older value of ours back at the close and a change of ours alone leaves
+/// no difference for the close to find. Each is written first and then
+/// acknowledged, so [`applying`] knows what the copies hold. Empty unless
+/// [`adopt_title_changes`] was asked. Returns what was written, for the log.
+///
+/// # Safety
+/// Each of `copies` is a writable settings block of [`BLOCK_SIZE`] bytes.
+pub unsafe fn keep_copies_in_step(copies: &[*mut u8]) -> Vec<Applied> {
+    let taken = take_applied();
+    if taken.is_empty() {
+        return taken;
+    }
+    for a in taken.iter().filter(|a| a.at + a.len <= BLOCK_SIZE) {
+        for &copy in copies {
+            // SAFETY: a field inside the block (checked), by the caller.
+            unsafe { store_field(copy.add(a.at), a.bytes()) };
+        }
+    }
+    acknowledge(&taken);
+    taken
+}
+
+/// The field `target` of `block` as an [`Applied`] for option `o`; `None`
+/// for one of the layer's own options and the output size.
+///
+/// # Safety
+/// As [`read`].
+unsafe fn applied(block: *const u8, o: &Opt) -> Option<Applied> {
+    let Target::Field { at, kind } = o.def.target else {
+        return None;
+    };
+    // SAFETY: inside the block (the table), by the caller.
+    let v = unsafe { read(block, at, kind) };
+    Some(Applied::of(o.def.key, at, kind, v, o.number(v), 0))
+}
+
+/// Whether `v` is a value the title's menu's copies hold for option `o`, or
+/// one being written into them now.
+fn in_copies(o: &Opt, v: f64) -> bool {
+    let same = |c: f64| (c - v).abs() <= 1e-4;
+    o.copies.is_some_and(same) || o.syncing.is_some_and(same)
+}
+
+/// Whether `was`, the value a block the title applies holds for option `o`
+/// whose value `v` is ours (from the file), is a change of the title's menu:
+/// neither ours now, nor the one the last apply put in, nor one the menu's
+/// copies hold (they carry it back unchanged at its close). Never for an
+/// option a variable fixes, nor before ours were put in once.
+fn title_changed(o: &Opt, was: f64, v: f64) -> bool {
+    let differs = |ours: f64| (ours - was).abs() > 1e-4;
+    o.env.is_none()
+        && matches!(o.def.target, Target::Field { .. })
+        && differs(v)
+        && o.put.is_some_and(differs)
+        && !in_copies(o, was)
+}
+
+/// The title's own value of option `o`, at `default` (none of ours is
+/// written), when `was`, the value a block the title applies holds for it,
+/// is not it but one the title's menu's copies hold: the menu's close
+/// carries that back (the player kept or discarded the menu's changes), and
+/// it is a value of ours from before the option went to `default`, not the
+/// title's own. `None` otherwise, and before the title's own value is known.
+/// The player's own change of the field in the title's menu to exactly that
+/// value reads the same and is put back too.
+fn carried_back(o: &Opt, was: f64) -> Option<f64> {
+    let own = o.title?;
+    (in_copies(o, was) && (own - was).abs() > 1e-4).then_some(own)
+}
+
+/// Changes waiting for [`save_now`]: taken under the settings' lock, written
+/// off it.
+static TO_SAVE: Mutex<Vec<FileChoice>> = Mutex::new(Vec::new());
+
+/// Writes `choices` from a thread of its own, soon: for a change seen on a
+/// title thread, which is not held by the disk. Under the settings' lock
+/// (it numbers them); only [`TO_SAVE`]'s short lock is taken here.
+fn save_soon(choices: Vec<FileChoice>) {
+    TO_SAVE.lock().unwrap_or_else(|e| e.into_inner()).extend(choices);
+    static SAVER: std::sync::OnceLock<std::sync::mpsc::Sender<()>> = std::sync::OnceLock::new();
+    let tx = SAVER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let spawned = std::thread::Builder::new().name("settings: save".into()).spawn(move || {
+            while rx.recv().is_ok() {
+                while rx.try_recv().is_ok() {}
+                save_now();
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!("settings: no thread to write the file ({e}); a change of the title's menu is kept for this run only");
+        }
+        tx
+    });
+    let _ = tx.send(());
+}
+
+/// Writes the changes [`save_soon`] was given, with the settings' lock let
+/// go. One caller at a time (the save thread, a test), so a caller that
+/// returns has seen every change given before it was called written.
+fn save_now() {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let taken = std::mem::take(&mut *TO_SAVE.lock().unwrap_or_else(|e| e.into_inner()));
+    for choice in taken {
+        if let Err(e) = choice.write(None) {
+            tracing::warn!(
+                "settings: {} = {} not written to {} ({e}); kept for this run only",
+                choice.def.key,
+                choice.value,
+                choice.path.display()
+            );
+        }
+    }
 }
 
 /// The title's settings manager is hooked: its apply always, its update's
@@ -859,7 +1468,10 @@ pub unsafe fn applying(block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let draw_scale = draw_scale_value(&s.opts);
+    let adopt = ADOPT.load(Ordering::Acquire) && !first;
     let mut ours = Vec::new();
+    let mut adopted = Vec::new();
+    let mut put_back = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
@@ -867,6 +1479,20 @@ pub unsafe fn applying(block: *mut u8) {
         };
         match o.written() {
             None => {
+                o.put = None;
+                // The draw scale writes the scaled fields itself below.
+                let scaled = draw_scale.is_some() && is_draw_scale_controlled(o.def.key);
+                if let Some(own) = (adopt && !scaled).then(|| carried_back(o, was)).flatten() {
+                    // SAFETY: the caller's block, writable.
+                    unsafe { put(block, o.def.target, own) };
+                    put_back.push(format!(
+                        "{} {} (the title's {})",
+                        o.def.key,
+                        o.number(was),
+                        o.number(own)
+                    ));
+                    continue;
+                }
                 if first
                     || o.title.is_none()
                     || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key))
@@ -874,7 +1500,21 @@ pub unsafe fn applying(block: *mut u8) {
                     o.title = Some(was);
                 }
             }
+            // The player changed it in the title's menu: the new value is the
+            // file's, as if chosen in F10 (`default` when no choice has it);
+            // the block keeps it.
+            Some(v) if adopt && title_changed(o, was, v) => {
+                let pick = o.def.choices.iter().position(|c| (c.value - was).abs() < 1e-4);
+                let before = o.text(o.wanted);
+                o.wanted = pick;
+                o.running = pick;
+                o.queued = None;
+                o.title = Some(was);
+                o.put = pick.map(|i| o.def.choices[i].value);
+                adopted.push((o.def, before, o.text(pick), pick));
+            }
             Some(v) => {
+                o.put = Some(v);
                 if first {
                     o.title = Some(was);
                 }
@@ -896,15 +1536,65 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
+    let mut to_save = Vec::new();
+    for (def, before, now, pick) in &adopted {
+        let Some(o) = s.opts.iter().position(|o| o.def.key == def.key) else { continue };
+        let choice = FileChoice::of(s, o, *pick);
+        s.opts[o].changed = choice.revision;
+        s.file.set(def.key, choice.value, def.page);
+        REVISION.fetch_add(1, Ordering::Release);
+        println!(
+            "settings       the title's menu: {} {before} -> {now}, kept; written to {}",
+            def.key,
+            s.path.display()
+        );
+        to_save.push(choice);
+    }
+    if !to_save.is_empty() {
+        save_soon(to_save);
+    }
+    if !put_back.is_empty() {
+        println!(
+            "settings       the title's menu gave back values of ours its options no longer have: {}; the title's own put back",
+            put_back.join(", ")
+        );
+    }
     if let Some(scale) = draw_scale {
         // SAFETY: `block` is writable (`BLOCK_SIZE` bytes) per caller contract.
         unsafe { apply_draw_scale(block, &s.opts, Some(scale)) };
         if first {
             ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
         }
+        // The scaled fields are ours too while the draw scale is set
+        // ([`title_changed`]).
+        for o in s
+            .opts
+            .iter_mut()
+            .filter(|o| is_draw_scale_controlled(o.def.key) && o.written().is_none())
+        {
+            if o.title.is_some() {
+                // SAFETY: the caller's block.
+                o.put = unsafe { get(block, o.def.target) };
+            }
+        }
     }
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
+    let mut keep = Vec::new();
+    for o in &mut s.opts {
+        if !matches!(o.def.target, Target::Field { .. }) {
+            continue;
+        }
+        // SAFETY: the caller's block.
+        o.current = unsafe { get(block, o.def.target) };
+        if std::mem::take(&mut o.sync) {
+            // SAFETY: as above.
+            keep.extend(unsafe { applied(block, o) });
+        }
+    }
+    for a in keep {
+        keep_applied(s, a);
+    }
     if first {
         println!(
             "settings       the title's first settings apply: {}",
@@ -1127,41 +1817,8 @@ pub unsafe fn asking(manager: usize) {
     unsafe {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
-    let mut given = Vec::new();
-    let mut live_frame_rate: Option<Option<u32>> = None;
-    let mut recalc_draw_scale = false;
-    for o in &mut s.opts {
-        let Some(pick) = o.queued.take() else {
-            continue;
-        };
-        o.running = pick;
-        if o.def.target == Target::DrawScale {
-            recalc_draw_scale = true;
-            given.push(format!(
-                "draw_scale={}",
-                pick.map_or("default", |i| o.def.choices[i].text)
-            ));
-        } else if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
-        {
-            // SAFETY: our copy, BLOCK_SIZE bytes.
-            unsafe { put(block, o.def.target, v) };
-            given.push(format!("{}={}", o.def.key, o.number(v)));
-            if o.def.key == "frame_rate" {
-                live_frame_rate = Some(Some(v.round() as u32));
-            }
-            if is_draw_scale_controlled(o.def.key) && pick.is_none() {
-                recalc_draw_scale = true;
-            }
-        } else if o.def.key == "frame_rate" {
-            live_frame_rate = Some(None);
-        }
-    }
-    if recalc_draw_scale {
-        let scale = draw_scale_value(&s.opts);
-        // SAFETY: our copy, BLOCK_SIZE bytes.
-        unsafe { apply_draw_scale(block, &s.opts, scale) };
-    }
+    // SAFETY: our copy, BLOCK_SIZE bytes.
+    let (given, live_frame_rate) = unsafe { give_queued(s, block) };
     QUEUED.store(false, Ordering::Release);
     drop(guard);
     if let Some(fps) = live_frame_rate {
@@ -1194,6 +1851,60 @@ pub unsafe fn asking(manager: usize) {
     drop(copy);
 }
 
+/// The changes of ours waiting for the manager's update into `block`, a
+/// copy of the current block for the manager's set ([`asking`]): what was
+/// given, for the log, and the frame-rate cap's new value if it was one.
+///
+/// # Safety
+/// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn give_queued(s: &mut State, block: *mut u8) -> (Vec<String>, Option<Option<u32>>) {
+    let mut given = Vec::new();
+    let mut live_frame_rate: Option<Option<u32>> = None;
+    let mut recalc_draw_scale = false;
+    let keep = ADOPT.load(Ordering::Acquire);
+    for o in &mut s.opts {
+        let Some(pick) = o.queued.take() else {
+            continue;
+        };
+        o.running = pick;
+        if o.def.target == Target::DrawScale {
+            recalc_draw_scale = true;
+            given.push(format!(
+                "draw_scale={}",
+                pick.map_or("default", |i| o.def.choices[i].text)
+            ));
+        } else if o.def.target.in_block()
+            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+        {
+            // SAFETY: our copy, BLOCK_SIZE bytes.
+            unsafe { put(block, o.def.target, v) };
+            o.sync = keep;
+            given.push(format!("{}={}", o.def.key, o.number(v)));
+            if o.def.key == "frame_rate" {
+                live_frame_rate = Some(Some(v.round() as u32));
+            }
+            if is_draw_scale_controlled(o.def.key) && pick.is_none() {
+                recalc_draw_scale = true;
+            }
+        } else if o.def.key == "frame_rate" {
+            live_frame_rate = Some(None);
+        }
+    }
+    if recalc_draw_scale {
+        let scale = draw_scale_value(&s.opts);
+        // SAFETY: our copy, BLOCK_SIZE bytes.
+        unsafe { apply_draw_scale(block, &s.opts, scale) };
+        for o in s
+            .opts
+            .iter_mut()
+            .filter(|o| is_draw_scale_controlled(o.def.key) && o.written().is_none())
+        {
+            o.sync = keep;
+        }
+    }
+    (given, live_frame_rate)
+}
+
 /// The calling thread, for the log.
 fn thread() -> String {
     // SAFETY: a plain query.
@@ -1203,6 +1914,9 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tests that set the one [`STATE`] run one at a time.
+    static ONE_STATE: Mutex<()> = Mutex::new(());
 
     #[test]
     fn panel_scale_env_takes_a_percent_or_a_factor_within_bounds() {
@@ -1312,7 +2026,7 @@ mod tests {
         for (key, expected) in [("upscaler", "Game Default (TAAU)"), ("reflex", "off")] {
             let def = SETTINGS.iter().find(|d| d.key == key).unwrap();
             let i = def.choices.iter().position(|choice| choice.text == "off").unwrap();
-            let opt = Opt { def, wanted: Some(i), running: Some(i), queued: None, title: None, env: None };
+            let opt = Opt { def, wanted: Some(i), running: Some(i), queued: None, title: None, env: None, put: None, current: None, copies: None, syncing: None, sync: false, changed: 0 };
             assert_eq!(opt.text(Some(i)), expected);
             assert_eq!(opt.def.choices[i].text, "off");
         }
@@ -1456,6 +2170,7 @@ mod tests {
 
     #[test]
     fn ray_reconstruction_changes_live_and_saves_from_picture_menu() {
+        let _one = ONE_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let def = SETTINGS.iter().find(|setting| setting.target == Target::RayReconstruction).unwrap();
         let path = std::env::temp_dir().join(format!("larp-rr-menu-{}.ini", std::process::id()));
         let contents = "[picture]\nray_reconstruction = off\n";
@@ -1464,11 +2179,13 @@ mod tests {
         *state() = Some(State {
             path: path.clone(),
             file: file::File::parse(contents),
-            opts: vec![Opt { def, wanted: off, running: off, queued: None, title: None, env: None }],
+            opts: vec![Opt { def, wanted: off, running: off, queued: None, title: None, env: None, put: None, current: None, copies: None, syncing: None, sync: false, changed: 0 }],
             menu: menu::Menu::default(),
             manager: None,
             live: false,
             applied: false,
+            to_copies: Vec::new(),
+            generation: 0,
         });
         ours(def.target, Some(0.0));
 
@@ -1495,5 +2212,732 @@ mod tests {
         *state() = None;
         larp_gpu::rr::ask(None);
         std::fs::remove_file(path).unwrap();
+    }
+
+    fn opt(key: &str, wanted: Pick) -> Opt {
+        let def = SETTINGS.iter().find(|d| d.key == key).unwrap();
+        Opt { def, wanted, running: wanted, queued: None, title: None, env: None, put: None, current: None, copies: None, syncing: None, sync: false, changed: 0 }
+    }
+
+    fn with_state(name: &str, contents: &str, opts: Vec<Opt>, live: bool) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("larp-{name}-{}.ini", std::process::id()));
+        *state() = Some(State {
+            path: path.clone(),
+            file: file::File::parse(contents),
+            opts,
+            menu: menu::Menu::default(),
+            manager: None,
+            live,
+            applied: false,
+            to_copies: Vec::new(),
+            generation: 0,
+        });
+        path
+    }
+
+    #[test]
+    fn a_set_through_the_api_is_the_menus_change() {
+        let _one = ONE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let contents = "[untested]\nwater_quality = default\n";
+        let quality = |path: &Path| std::fs::read_to_string(path).unwrap();
+
+        // F10's way: the same `change`, by the menu's index scheme.
+        let path = with_state("api-menu", contents, vec![opt("water_quality", None)], true);
+        let high = parse(SETTINGS.iter().find(|d| d.key == "water_quality").unwrap(), "high").unwrap();
+        {
+            let mut guard = state();
+            let s = guard.as_mut().unwrap();
+            change(s, 0, high, "menu");
+        }
+        let by_menu = quality(&path);
+        std::fs::remove_file(&path).unwrap();
+
+        let path = with_state("api-set", contents, vec![opt("water_quality", None)], true);
+        let before = revision();
+        assert_eq!(set("water_quality", high, "test"), Ok(When::Now));
+        assert!(revision() > before);
+        assert_eq!(quality(&path), by_menu);
+        assert!(by_menu.contains("water_quality = high"));
+        let listing = option("water_quality").unwrap();
+        assert_eq!((listing.wanted, listing.value, listing.text.as_str()), (high, Some(2.0), "high"));
+        // Queued for the manager's update, as F10's change is.
+        assert_eq!(state().as_ref().unwrap().opts[0].queued, Some(high));
+
+        // The same value again changes nothing.
+        let same = revision();
+        assert_eq!(set("water_quality", high, "test"), Ok(When::Now));
+        assert_eq!(revision(), same);
+
+        assert_eq!(set("water_quality", Some(4), "test"), Err(SetError::NoChoice));
+        assert_eq!(set("no_such_key", None, "test"), Err(SetError::Unknown));
+        assert_eq!(set("water_quality", None, "test"), Ok(When::Now));
+        assert!(quality(&path).contains("water_quality = default"));
+        assert_eq!(listed().len(), 1);
+        *state() = None;
+        QUEUED.store(false, Ordering::Release);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn the_api_refuses_what_the_menu_refuses() {
+        let _one = ONE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(set("water_quality", None, "test"), Err(SetError::NotLoaded));
+        let mut fixed = opt("frame_rate", None);
+        fixed.env = Some(("30".to_owned(), 30.0));
+        let path = with_state(
+            "api-refused",
+            "",
+            vec![opt("resolution", None), opt("frame_warp", None), fixed, opt("gamma", None)],
+            false,
+        );
+        assert_eq!(set("resolution", Some(0), "test"), Err(SetError::NotListed));
+        assert_eq!(set("frame_warp", Some(1), "test"), Err(SetError::NotListed));
+        assert_eq!(set("frame_rate", Some(0), "test"), Err(SetError::Fixed("LARP_FRAME_RATE")));
+        let keys: Vec<&str> = listed().iter().map(|l| l.def.key).collect();
+        assert_eq!(keys, ["frame_rate", "gamma"]);
+        let fr = option("frame_rate").unwrap();
+        assert_eq!((fr.fixed_by, fr.value), (Some("LARP_FRAME_RATE"), Some(30.0)));
+        // Without the hook of the manager's update a change of the block waits for the next start.
+        assert!(matches!(set("gamma", Some(3), "test"), Ok(When::Start(_))));
+        assert!(option("gamma").unwrap().text == "3");
+        assert!(!path.exists() || std::fs::remove_file(&path).is_ok());
+        *state() = None;
+    }
+
+    #[test]
+    fn default_stands_for_the_layers_value_or_the_titles() {
+        let _one = ONE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gamma = opt("gamma", None);
+        gamma.title = Some(15.0);
+        let _ = with_state("api-default", "", vec![opt("upscaler_sharpening", None), gamma, opt("taa", None)], true);
+        let sharp = option("upscaler_sharpening").unwrap();
+        assert_eq!((sharp.value, sharp.default_text.as_str()), (Some(0.2), "default (0.2)"));
+        let gamma = option("gamma").unwrap();
+        assert_eq!((gamma.value, gamma.default_text.as_str()), (Some(15.0), "title (15)"));
+        // The title's value before its first apply is not known.
+        assert_eq!(option("taa").unwrap().value, None);
+        *state() = None;
+    }
+
+    #[test]
+    fn a_change_the_titles_menu_commits_is_kept() {
+        let _one = ONE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let water = SETTINGS.iter().find(|d| d.key == "water_quality").unwrap();
+        let Target::Field { at, kind } = water.target else { panic!() };
+        let low = parse(water, "low").unwrap();
+        let mut fixed = opt("lod_scale", Some(3));
+        fixed.env = Some(("1".to_owned(), 1.0));
+        let path = with_state(
+            "adopt",
+            "[untested]\nwater_quality = low\n",
+            vec![opt("water_quality", low), opt("taa", None), fixed],
+            true,
+        );
+        let mut block = vec![0u8; BLOCK_SIZE];
+        let b = block.as_mut_ptr();
+        let field = |b: *mut u8| unsafe { read(b, at, kind) };
+        let set_field = |b: *mut u8, v: f64| unsafe { write(b, at, kind, v) };
+        let wanted = || state().as_ref().unwrap().opts[0].wanted;
+        let saved = |path: &Path| {
+            save_now();
+            std::fs::read_to_string(path).unwrap()
+        };
+        adopt_title_changes();
+        // The title's menu opens: it copies the current block.
+        let opened = |b: *mut u8| title_menu_opened(Some(unsafe { std::slice::from_raw_parts(b, BLOCK_SIZE) }));
+
+        // The first apply never adopts: the title's saved 3 becomes ours, low.
+        set_field(b, 3.0);
+        unsafe { applying(b) };
+        assert_eq!((field(b), wanted()), (0.0, low));
+        // A copy of the current block, ours in it: nothing to adopt.
+        unsafe { applying(b) };
+        assert_eq!((field(b), wanted()), (0.0, low));
+
+        // The title's menu opens (its copy holds low) and commits high: kept.
+        opened(b);
+        set_field(b, 2.0);
+        let before = revision();
+        unsafe { applying(b) };
+        assert_eq!((field(b), wanted()), (2.0, Some(2)));
+        assert!(revision() > before);
+        assert!(saved(&path).contains("water_quality = high"));
+
+        // A value no choice has: `default`, the title's own, which stays.
+        opened(b);
+        set_field(b, 5.0);
+        unsafe { applying(b) };
+        assert_eq!((field(b), wanted()), (5.0, None));
+        assert!(saved(&path).contains("water_quality = default"));
+
+        // Ours changed while the title's menu was open (F10 or the native
+        // menu): its copy carries the old value back at its close, which is
+        // not the player's.
+        assert_eq!(set("water_quality", low, "test"), Ok(When::Now));
+        opened(b);
+        {
+            let mut guard = state();
+            let o = &mut guard.as_mut().unwrap().opts[0];
+            assert_eq!(o.copies, Some(5.0));
+            o.running = o.queued.take().unwrap();
+        }
+        set_field(b, 0.0);
+        unsafe { applying(b) };
+        assert_eq!((field(b), wanted()), (0.0, low));
+        set_field(b, 5.0);
+        unsafe { applying(b) };
+        assert_eq!((field(b), wanted()), (0.0, low));
+
+        // A variable fixes lod_scale: never adopted.
+        let Target::Field { at: lod_at, kind: lod_kind } = SETTINGS.iter().find(|d| d.key == "lod_scale").unwrap().target else {
+            panic!()
+        };
+        unsafe { write(b, lod_at, lod_kind, 4.0) };
+        unsafe { applying(b) };
+        assert_eq!(unsafe { read(b, lod_at, lod_kind) }, 1.0);
+
+        // Without the switch ours is put back, as before.
+        ADOPT.store(false, Ordering::Release);
+        opened(b);
+        set_field(b, 3.0);
+        unsafe { applying(b) };
+        assert_eq!((field(b), wanted()), (0.0, low));
+
+        *state() = None;
+        QUEUED.store(false, Ordering::Release);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The title's settings manager and its settings menu as far as a change
+    /// around the menu's close needs them (findings: the menu's open copies
+    /// the current block into the copy it puts back and the working copy
+    /// from it; its close commits the working copy through the manager's
+    /// set when it differs from the current block; the player's NO in the
+    /// save dialog puts the open copy back into the working copy and sets
+    /// it; the set takes nothing equal to the current block).
+    struct Title {
+        current: Vec<u8>,
+        working: Vec<u8>,
+        at_open: Vec<u8>,
+    }
+
+    impl Title {
+        fn new(fields: &[(&str, f64)]) -> Title {
+            let mut current = vec![0u8; BLOCK_SIZE];
+            for &(key, v) in fields {
+                let def = SETTINGS.iter().find(|d| d.key == key).unwrap();
+                unsafe { put(current.as_mut_ptr(), def.target, v) };
+            }
+            Title {
+                working: current.clone(),
+                at_open: current.clone(),
+                current,
+            }
+        }
+
+        /// The manager's set and, when it took the block, the update's apply.
+        fn set(&mut self, block: &[u8]) {
+            if block == self.current.as_slice() {
+                return;
+            }
+            let mut b = block.to_vec();
+            unsafe { applying(b.as_mut_ptr()) };
+            self.current = b;
+        }
+
+        /// The boot apply: ours in, the title's own read.
+        fn boot(&mut self) {
+            let mut b = self.current.clone();
+            unsafe { applying(b.as_mut_ptr()) };
+            self.current = b;
+        }
+
+        fn open(&mut self) {
+            self.at_open = self.current.clone();
+            self.working = self.at_open.clone();
+            title_menu_opened(Some(&self.at_open));
+        }
+
+        /// The manager's update condition gives the changes of ours.
+        fn give(&mut self) {
+            let mut b = self.current.clone();
+            {
+                let mut guard = state();
+                unsafe { give_queued(guard.as_mut().unwrap(), b.as_mut_ptr()) };
+            }
+            QUEUED.store(false, Ordering::Release);
+            self.set(&b);
+        }
+
+        /// What larp-nativemenu does at the open menu's update (the same
+        /// function, on the model's copies).
+        fn keep_in_step(&mut self) -> Vec<&'static str> {
+            let copies = [self.working.as_mut_ptr(), self.at_open.as_mut_ptr()];
+            let applied = unsafe { keep_copies_in_step(&copies) };
+            applied.iter().map(|a| a.key).collect()
+        }
+
+        /// The menu's close: the save dialog when the working copy differs
+        /// from the current block, answered `yes` or not.
+        fn close(&mut self, yes: bool) -> bool {
+            let dialog = self.working != self.current;
+            if dialog && !yes {
+                self.working = self.at_open.clone();
+            }
+            let working = self.working.clone();
+            self.set(&working);
+            dialog
+        }
+
+        fn get(&self, key: &str) -> f64 {
+            let def = SETTINGS.iter().find(|d| d.key == key).unwrap();
+            unsafe { super::get(self.current.as_ptr(), def.target).unwrap() }
+        }
+    }
+
+    fn pick_of(key: &str, text: &str) -> Pick {
+        parse(SETTINGS.iter().find(|d| d.key == key).unwrap(), text).unwrap()
+    }
+
+    /// FINDING A of the live check (2026-12-12): ours in the block when the
+    /// title's menu opened, the option set to `default` while it was open
+    /// (on the native row, or in F10: the same `change`), the menu closed
+    /// with NO or YES in its save dialog. Its copies carry our earlier value
+    /// back; that must never become the title's own value.
+    #[test]
+    fn the_titles_menu_never_teaches_the_titles_value_from_a_copy_of_ours() {
+        let _one = ONE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let titles = [
+            ("motion_blur", 1.0),
+            ("motion_blur_limit", 16.0),
+            ("water_quality", 4.0),
+        ];
+        for yes in [false, true] {
+            let path = with_state(
+                "carried-back",
+                "",
+                vec![
+                    opt("motion_blur", pick_of("motion_blur", "off")),
+                    opt("motion_blur_limit", pick_of("motion_blur_limit", "4")),
+                    opt("water_quality", pick_of("water_quality", "low")),
+                ],
+                true,
+            );
+            adopt_title_changes();
+            let mut t = Title::new(&titles);
+            t.boot();
+            assert_eq!(
+                (
+                    t.get("motion_blur"),
+                    t.get("motion_blur_limit"),
+                    t.get("water_quality")
+                ),
+                (0.0, 4.0, 0.0)
+            );
+
+            t.open();
+            // The native row and F10 set default while the menu is open.
+            assert_eq!(set("motion_blur", None, "native menu"), Ok(When::Reset));
+            assert_eq!(set("water_quality", None, "native menu"), Ok(When::Now));
+            {
+                let mut guard = state();
+                let s = guard.as_mut().unwrap();
+                change(s, 1, None, "menu");
+            }
+            t.give();
+            assert_eq!(
+                (
+                    t.get("motion_blur"),
+                    t.get("motion_blur_limit"),
+                    t.get("water_quality")
+                ),
+                (1.0, 16.0, 4.0)
+            );
+
+            // Without the native menu's update in between (the menu closed
+            // before it ran): the save dialog, and either answer brings our
+            // earlier values back. The title's own are put back.
+            assert!(t.close(yes), "the dialog");
+            assert_eq!(
+                (
+                    t.get("motion_blur"),
+                    t.get("motion_blur_limit"),
+                    t.get("water_quality")
+                ),
+                (1.0, 16.0, 4.0),
+                "yes: {yes}"
+            );
+            for (key, text) in [
+                ("motion_blur", "title (on)"),
+                ("motion_blur_limit", "title (16)"),
+                ("water_quality", "title (4)"),
+            ] {
+                let l = option(key).unwrap();
+                assert_eq!(
+                    (l.wanted, l.default_text.as_str()),
+                    (None, text),
+                    "{key}, yes: {yes}"
+                );
+            }
+            // The next give of `default` gives the title's own value.
+            assert_eq!(
+                set(
+                    "water_quality",
+                    pick_of("water_quality", "high"),
+                    "native menu"
+                ),
+                Ok(When::Now)
+            );
+            assert_eq!(set("water_quality", None, "native menu"), Ok(When::Now));
+            t.give();
+            assert_eq!(t.get("water_quality"), 4.0);
+
+            // The player's own change in the title's rows at `default` is
+            // still the title's value (the menu opened with no value of ours
+            // in the field).
+            t.open();
+            let def = SETTINGS
+                .iter()
+                .find(|d| d.key == "motion_blur_limit")
+                .unwrap();
+            unsafe { put(t.working.as_mut_ptr(), def.target, 8.0) };
+            assert!(t.close(yes));
+            let expected = if yes {
+                (8.0, "title (8)")
+            } else {
+                (16.0, "title (16)")
+            };
+            assert_eq!(
+                (
+                    t.get("motion_blur_limit"),
+                    option("motion_blur_limit").unwrap().default_text.as_str()
+                ),
+                expected
+            );
+
+            ADOPT.store(false, Ordering::Release);
+            *state() = None;
+            QUEUED.store(false, Ordering::Release);
+            let _ = take_applied();
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// With the native menu's update between a change and the close, the
+    /// menu's copies hold the applied values of ours: no difference from
+    /// them at the close (no save dialog from them), and NO or YES keeps
+    /// them.
+    #[test]
+    fn the_menus_copies_kept_in_step_with_changes_of_ours() {
+        let _one = ONE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        for yes in [false, true] {
+            let path = with_state(
+                "in-step",
+                "",
+                vec![
+                    opt("motion_blur", None),
+                    opt("water_quality", pick_of("water_quality", "low")),
+                    opt("gamma", None),
+                ],
+                true,
+            );
+            adopt_title_changes();
+            let _ = take_applied();
+            let mut t = Title::new(&[
+                ("motion_blur", 1.0),
+                ("water_quality", 4.0),
+                ("gamma", 15.0),
+            ]);
+            t.boot();
+            t.open();
+
+            // Set by the native row: off, then a file value to default.
+            assert_eq!(
+                set("motion_blur", pick_of("motion_blur", "off"), "native menu"),
+                Ok(When::Reset)
+            );
+            assert_eq!(set("water_quality", None, "native menu"), Ok(When::Now));
+            t.give();
+            let mut kept = t.keep_in_step();
+            kept.sort_unstable();
+            assert_eq!(kept, ["motion_blur", "water_quality"]);
+            // Set by F10 while the menu is open: the same.
+            {
+                let mut guard = state();
+                change(guard.as_mut().unwrap(), 0, None, "menu");
+            }
+            t.give();
+            assert_eq!(t.keep_in_step(), ["motion_blur"]);
+            assert!(t.keep_in_step().is_empty(), "taken once");
+
+            assert!(!t.close(yes), "no difference from changes of ours");
+            assert_eq!((t.get("motion_blur"), t.get("water_quality")), (1.0, 4.0));
+
+            // A change of the player's in the title's own rows still raises
+            // it, and only that change is the menu's.
+            t.open();
+            assert_eq!(
+                set(
+                    "water_quality",
+                    pick_of("water_quality", "high"),
+                    "native menu"
+                ),
+                Ok(When::Now)
+            );
+            t.give();
+            t.keep_in_step();
+            let def = SETTINGS.iter().find(|d| d.key == "gamma").unwrap();
+            unsafe { put(t.working.as_mut_ptr(), def.target, 17.0) };
+            assert!(t.close(yes));
+            assert_eq!(t.get("water_quality"), 2.0, "ours, either answer");
+            assert_eq!(t.get("gamma"), if yes { 17.0 } else { 15.0 });
+
+            // Values applied while the menu is closed are for no copy: the
+            // next open makes its copies from the current block.
+            assert_eq!(set("water_quality", None, "native menu"), Ok(When::Now));
+            t.give();
+            t.open();
+            assert!(t.keep_in_step().is_empty());
+
+            ADOPT.store(false, Ordering::Release);
+            *state() = None;
+            QUEUED.store(false, Ordering::Release);
+            let _ = std::fs::remove_file(&path);
+        }
+        // Without the adopt rule nothing is kept for a menu.
+        let path = with_state("in-step-off", "", vec![opt("water_quality", None)], true);
+        let mut t = Title::new(&[("water_quality", 4.0)]);
+        t.boot();
+        assert_eq!(
+            set(
+                "water_quality",
+                pick_of("water_quality", "low"),
+                "native menu"
+            ),
+            Ok(When::Now)
+        );
+        t.give();
+        assert!(take_applied().is_empty());
+        *state() = None;
+        QUEUED.store(false, Ordering::Release);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Review, scenario A: a value the menu's copies took after the menu
+    /// opened. Ours 4 over the title's 16 at the open; 8 set and synced into
+    /// the copies; then `default` (the block gets 16) and the menu closed
+    /// before its next update: its copies carry 8 back, which is not the
+    /// title's own value.
+    #[test]
+    fn a_value_the_copies_took_after_the_open_is_no_title_value() {
+        let _one = ONE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        for yes in [false, true] {
+            let path = with_state(
+                "copies-later",
+                "",
+                vec![opt("motion_blur_limit", pick_of("motion_blur_limit", "4"))],
+                true,
+            );
+            adopt_title_changes();
+            let mut t = Title::new(&[("motion_blur_limit", 16.0)]);
+            t.boot();
+            t.open();
+            assert_eq!(set("motion_blur_limit", pick_of("motion_blur_limit", "8"), "native menu"), Ok(When::Now));
+            t.give();
+            assert_eq!(t.keep_in_step(), ["motion_blur_limit"]);
+            assert_eq!(set("motion_blur_limit", None, "native menu"), Ok(When::Now));
+            t.give();
+            assert_eq!(t.get("motion_blur_limit"), 16.0);
+            // Closed before the next update: the copies still hold 8.
+            assert!(t.close(yes));
+            assert_eq!(t.get("motion_blur_limit"), 16.0, "yes: {yes}");
+            let l = option("motion_blur_limit").unwrap();
+            assert_eq!((l.wanted, l.default_text.as_str()), (None, "title (16)"), "yes: {yes}");
+
+            ADOPT.store(false, Ordering::Release);
+            *state() = None;
+            QUEUED.store(false, Ordering::Release);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// Review, scenario B: the title's own value the menu opened with,
+    /// chosen again by the player after a change of ours went into the
+    /// copies, is the player's change and is kept.
+    #[test]
+    fn the_players_choice_of_the_value_at_the_open_is_kept() {
+        let _one = ONE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let path = with_state("copies-choice", "", vec![opt("gamma", None)], true);
+        adopt_title_changes();
+        let mut t = Title::new(&[("gamma", 16.0)]);
+        t.boot();
+        t.open();
+        assert_eq!(set("gamma", pick_of("gamma", "17"), "native menu"), Ok(When::Now));
+        t.give();
+        assert_eq!(t.keep_in_step(), ["gamma"]);
+        let def = SETTINGS.iter().find(|d| d.key == "gamma").unwrap();
+        unsafe { put(t.working.as_mut_ptr(), def.target, 16.0) };
+        assert!(t.close(true));
+        assert_eq!(t.get("gamma"), 16.0);
+        assert_eq!(option("gamma").unwrap().wanted, pick_of("gamma", "16"));
+        save_now();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("gamma = 16"));
+
+        ADOPT.store(false, Ordering::Release);
+        *state() = None;
+        QUEUED.store(false, Ordering::Release);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Review, finding 4: an apply of ours between the title's copy at the
+    /// open and the layer hearing of the open (the apply runs on its own
+    /// thread) is not lost: the copy lacks it, so it is kept for the copies.
+    #[test]
+    fn an_apply_between_the_titles_copy_and_the_open_reaches_the_copies() {
+        let _one = ONE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        for yes in [false, true] {
+            let path = with_state(
+                "copies-open",
+                "",
+                vec![opt("water_quality", pick_of("water_quality", "low"))],
+                true,
+            );
+            adopt_title_changes();
+            let mut t = Title::new(&[("water_quality", 4.0)]);
+            t.boot();
+            // The title's open copies the current block (low) ...
+            t.at_open = t.current.clone();
+            t.working = t.at_open.clone();
+            // ... a change of ours is applied meanwhile ...
+            assert_eq!(set("water_quality", pick_of("water_quality", "high"), "native menu"), Ok(When::Now));
+            t.give();
+            assert_eq!(t.get("water_quality"), 2.0);
+            // ... and then the layer hears of the open, with that copy.
+            title_menu_opened(Some(&t.at_open));
+            assert_eq!(t.keep_in_step(), ["water_quality"]);
+            assert!(!t.close(yes), "the copies hold ours: no difference");
+            assert_eq!(t.get("water_quality"), 2.0);
+            assert_eq!(option("water_quality").unwrap().wanted, pick_of("water_quality", "high"));
+
+            ADOPT.store(false, Ordering::Release);
+            *state() = None;
+            QUEUED.store(false, Ordering::Release);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// Review, finding 5: changes are written in any order from different
+    /// threads, and a change written late never replaces a later one of the
+    /// same option; each write changes its own option only (F10's way).
+    #[test]
+    fn an_older_change_never_replaces_a_newer_one() {
+        let path = std::env::temp_dir().join(format!("larp-in-order-{}.ini", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let def = |key: &str| SETTINGS.iter().find(|d| d.key == key).unwrap();
+        let choice = |key: &str, value: &'static str, revision: u64| FileChoice {
+            path: path.clone(),
+            def: def(key),
+            value,
+            revision,
+            fallback: "[untested]\n".to_owned(),
+        };
+        assert_eq!(choice("water_quality", "high", u64::MAX - 1).write(None).unwrap(), true);
+        assert_eq!(choice("water_quality", "low", u64::MAX - 2).write(None).unwrap(), false);
+        // Another option's older change is no older value of this one.
+        assert_eq!(choice("taa", "off", u64::MAX - 3).write(None).unwrap(), true);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("water_quality = high") && text.contains("taa = off"), "{text}");
+        // Onto the file's latest text: an edit made beside it stays.
+        std::fs::write(&path, text.replace("[untested]", "[untested]\n; kept")).unwrap();
+        assert_eq!(choice("water_quality", "ultra", u64::MAX).write(None).unwrap(), true);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("; kept") && text.contains("water_quality = ultra"), "{text}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Review of the 0.7.0 port: a file that is gone is written again from
+    /// the text last written, so a text taken before another option's write
+    /// (F10's held file, a change's fallback) does not bring that option's
+    /// older value back.
+    #[test]
+    fn a_missing_file_comes_back_with_every_written_change() {
+        let path = std::env::temp_dir().join(format!("larp-recreate-{}.ini", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let def = |key: &str| SETTINGS.iter().find(|d| d.key == key).unwrap();
+        let choice = |key: &str, value: &'static str, revision: u64| FileChoice {
+            path: path.clone(),
+            def: def(key),
+            value,
+            revision,
+            fallback: "[untested]\ntaa = on\n".to_owned(),
+        };
+        // F10's held text, read before the other option's write.
+        let mut held = file::File::parse("[untested]\ntaa = on\n");
+        assert_eq!(choice("taa", "off", 1).write(None).unwrap(), true);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(choice("water_quality", "high", 2).write(Some(&mut held)).unwrap(), true);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("taa = off") && text.contains("water_quality = high"), "{text}");
+        assert!(held.text().contains("taa = off"), "{}", held.text());
+        // The same from a change's own fallback.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(choice("water_quality", "low", 3).write(None).unwrap(), true);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("taa = off") && text.contains("water_quality = low"), "{text}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Review, finding 5: a change's file write needs no settings' lock
+    /// ([`set`] lets it go first): it finishes while another thread holds
+    /// the lock.
+    #[test]
+    fn a_changes_file_write_needs_no_settings_lock() {
+        let _one = ONE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let path = with_state("set-unlocked", "", vec![opt("water_quality", None)], true);
+        let _ = std::fs::remove_file(&path);
+        let held = state();
+        let choice = FileChoice::of(held.as_ref().unwrap(), 0, pick_of("water_quality", "high"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(choice.write(None).map_err(|e| e.to_string()));
+        });
+        let written = rx.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(written, Ok(Ok(true)), "written while the lock is held elsewhere");
+        drop(held);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("water_quality = high"));
+        *state() = None;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// As F10's change since 0.7.0: a [`set`] whose file write fails changes
+    /// nothing (and can be asked again); one that a later change of the same
+    /// option overtook leaves that one standing.
+    #[test]
+    fn a_set_changes_nothing_unless_written_and_not_overtaken() {
+        let _one = ONE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let high = pick_of("water_quality", "high");
+        // A folder where the file should be: it cannot be read or replaced.
+        let path = with_state("set-unwritable", "", vec![opt("water_quality", None)], true);
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        assert_eq!(set("water_quality", high, "test"), Err(SetError::NotWritten));
+        {
+            let guard = state();
+            let o = &guard.as_ref().unwrap().opts[0];
+            assert_eq!((o.wanted, o.queued, o.changed), (None, None, 0));
+        }
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(set("water_quality", high, "test"), Ok(When::Now));
+        assert_eq!(state().as_ref().unwrap().opts[0].wanted, high);
+        let _ = std::fs::remove_file(&path);
+
+        // A later change of the option was made while this one was written.
+        let path = with_state("set-overtaken", "", vec![opt("water_quality", None)], true);
+        state().as_mut().unwrap().opts[0].changed = u64::MAX;
+        assert_eq!(set("water_quality", high, "test"), Err(SetError::Replaced));
+        assert_eq!(state().as_ref().unwrap().opts[0].wanted, None);
+        *state() = None;
+        QUEUED.store(false, Ordering::Release);
+        let _ = std::fs::remove_file(&path);
     }
 }

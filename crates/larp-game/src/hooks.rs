@@ -686,6 +686,211 @@ pub struct SettingsManager {
     pub set_slot: usize,
 }
 
+/// The title's own settings menu (the pause menu's Settings), which
+/// `larp-nativemenu` gives a tab of the layer's options: its text lookup,
+/// the list of its tabs, the rows of the tab shown and the update of the
+/// open menu, with the title functions, globals, offsets and keys that use.
+/// Rows of the tab are objects of ours laid out as the title's row classes,
+/// with copies of their vtables (`row_classes`).
+#[derive(Debug, Clone, Copy)]
+pub struct SettingsMenu {
+    /// `ui_text_resolve(ctx, hash, empty_if_missing) -> text`: every text
+    /// key a UI text shows, looked up under the text lock in the loaded text
+    /// blocks; on a miss `text_missing` (an empty string) when the flag byte
+    /// is set, else null. Detoured: the layer answers its own keys, and only
+    /// where the title has no text.
+    pub text_resolve: Function,
+    /// Offset of the empty string a miss returns (`.rdata`).
+    pub text_missing: usize,
+    /// `ui_settings_tab_list_build(presenter)`: clears the menu's tab list
+    /// and adds the title's tabs through `add_tab`. Its one caller is the
+    /// menu's open, right after it stores the presenter in `presenter`, so
+    /// it runs once each time the menu opens. Detoured: the layer's tab
+    /// goes after the title's.
+    pub tab_list_build: Function,
+    /// `ui_settings_add_tab(presenter, &id, name, heading, layout)`: a tab
+    /// item appended to the list (compared, not detoured).
+    pub add_tab: Function,
+    /// Offset of the open menu's presenter (`.data`; null while closed).
+    pub presenter: usize,
+    /// `ui_settings_sections_finish(builder, count) -> items`: sorts the
+    /// sections of the tab being built and counts their shown rows. Its one
+    /// caller is the build of a tab's rows, after the rows of the title's
+    /// settings were made. Detoured: the layer's rows go in first.
+    pub sections_finish: Function,
+    /// `ui_settings_section_get(builder, &{key, priority}) -> section`: the
+    /// builder's section with that key, made if there is none (compared).
+    pub section_get: Function,
+    /// `ptr_array_grow(array, capacity)`: a `{u32 capacity, u32 count,
+    /// ptr items}` array grown to `capacity` (compared).
+    pub array_grow: Function,
+    /// `ui_settings_presenter_update(presenter)`: the open menu's update,
+    /// every frame it is shown. Detoured: values changed elsewhere go to
+    /// the rows.
+    pub presenter_update: Function,
+    /// `ui_push_u8 / u32 / f32(field, value, path, member)`: writes a bound
+    /// field of a row and tells the widgets bound to `path` + `member`;
+    /// nothing at all while `bind_system` is null (compared).
+    pub push_u8: Function,
+    pub push_u32: Function,
+    pub push_f32: Function,
+    /// Offset of the UI binding system (`.data`).
+    pub bind_system: usize,
+    /// The settings app's handlers of the RESTORE DEFAULT and RESTORE ALL
+    /// prompts, `(presenter)`: the first walks the tab shown to its focused
+    /// row (`MenuLayout::presenter_focus`), the second every row of every
+    /// section of it, and for a row of the classes in `row_classes` each
+    /// restores the setting node the row holds at +0x40 (they check the
+    /// row's `CanRestoreDefault` only for rows of other classes). Rows of
+    /// the layer have no node there. Detoured: on the layer's tab they set
+    /// the focused row, or every row, to `default`.
+    pub restore_default: Function,
+    pub restore_all: Function,
+    /// Places the table's facts rest on, compared in the image before any
+    /// is used: each the end of an instruction whose last four bytes are a
+    /// 32-bit displacement that must reach `target`.
+    pub links: &'static [Link],
+    /// Code bytes an offset of the table rests on where no displacement to
+    /// a function or global ties it (an instruction's displacement into an
+    /// object of the menu), compared in the image as `links` are.
+    pub pins: &'static [Pin],
+    pub row_classes: RowClasses,
+    pub layout: MenuLayout,
+    pub keys: MenuKeys,
+}
+
+/// A 32-bit displacement that ends at `at` and reaches `target`, both
+/// offsets in the image.
+#[derive(Debug, Clone, Copy)]
+pub struct Link {
+    pub name: &'static str,
+    pub at: usize,
+    pub target: usize,
+}
+
+/// Bytes the image holds at `at`, an offset in it.
+#[derive(Debug, Clone, Copy)]
+pub struct Pin {
+    pub name: &'static str,
+    pub at: usize,
+    pub bytes: &'static [u8],
+}
+
+/// A vtable of the title (`.rdata`): its offset and its slots' offsets.
+#[derive(Debug, Clone, Copy)]
+pub struct Vtable {
+    pub rva: usize,
+    pub slots: &'static [usize],
+}
+
+/// The vtables of the settings menu's row classes: the row of a switch
+/// (a u8 value), of a whole number (i32) and of a float, each 10 class
+/// slots and the 2 of the row's change listener after them; and the two
+/// sub-objects every row has at +0x08 and +0x10. Slot 0 of each gives the
+/// row back to the title's row pool, 7 reads the value from the setting
+/// the row stands for, 8 decides whether it is shown, 9 tells the bound
+/// widgets the row's values; the listener's slot 1 is called after the
+/// player changed the row's value.
+#[derive(Debug, Clone, Copy)]
+pub struct RowClasses {
+    pub switch: Vtable,
+    pub whole: Vtable,
+    pub float: Vtable,
+    pub sub_08: Vtable,
+    pub sub_10: Vtable,
+}
+
+/// Offsets in the settings menu's objects.
+#[derive(Debug, Clone, Copy)]
+pub struct MenuLayout {
+    /// In the presenter: the tab list (`{.., u32 capacity +0x18, u32 count
+    /// +0x1C, ptr items +0x20}`), the rows' builder, and the byte that asks
+    /// the next update to count and lay the list out again.
+    pub presenter_tabs: usize,
+    pub tabs_capacity: usize,
+    pub tabs_count: usize,
+    pub tabs_items: usize,
+    /// In a tab item: its id.
+    pub tab_id: usize,
+    pub presenter_builder: usize,
+    pub presenter_relayout: usize,
+    /// In the presenter: the focused row, as its index among the shown rows
+    /// of the shown tab (sections in the builder's order, rows whose state
+    /// is not 2), which RESTORE DEFAULT walks to.
+    pub presenter_focus: usize,
+    /// The menu's two copies of the settings block in the presenter, laid
+    /// out as the manager's (`crate::settings::BLOCK_SIZE` bytes each): the
+    /// working copy its rows edit, which its close commits through the
+    /// manager's set when it differs from the current block, and the copy
+    /// made at its open, which the player's discard (NO in the menu's save
+    /// dialog) copies back over the working copy and sets.
+    pub presenter_working: usize,
+    pub presenter_at_open: usize,
+    /// In the builder: its sections (`u32 capacity`, `u32 count`, `ptr`)
+    /// and the id of the tab it builds.
+    pub builder_sections_capacity: usize,
+    pub builder_sections_count: usize,
+    pub builder_sections: usize,
+    pub builder_tab: usize,
+    /// A section: `{u32 capacity, u32 count, ptr rows}` at its start, its
+    /// key (the heading's text key) and priority; `section_size` bytes.
+    pub section_size: usize,
+    pub section_key: usize,
+    /// A section's byte that is 1 when it has a shown row.
+    pub section_shown: usize,
+    /// In a row: its sort priority (high first), its label's and its
+    /// description's text keys, the item template, its state (0 shown, 1
+    /// shown disabled, 2 hidden), the bound `Enabled` and
+    /// `CanRestoreDefault` bytes, the value conversion key, the listener
+    /// sub-object, and `Value, Minimum, Maximum, Step, Index, RangeSize`
+    /// from `row_value` (u8 each in a switch row, else 4 bytes each).
+    pub row_priority: usize,
+    pub row_name: usize,
+    pub row_description: usize,
+    pub row_template: usize,
+    pub row_state: usize,
+    pub row_enabled: usize,
+    pub row_can_restore: usize,
+    pub row_converter: usize,
+    pub row_listener: usize,
+    pub row_value: usize,
+    /// A switch row's size and the size of the other two.
+    pub row_size_switch: usize,
+    pub row_size_number: usize,
+    /// The listener sub-object's vtable is the class vtable at this offset.
+    pub listener_slots: usize,
+    /// A binding path (the one slot 9 is given): `ptr data` (to its own
+    /// elements), `u64 length`, the elements (u32 hashes) at
+    /// `path_elements`, `i32 count` at `path_count`; `path_size` bytes, at
+    /// most `path_capacity` elements.
+    pub path_size: usize,
+    pub path_length: usize,
+    pub path_elements: usize,
+    pub path_count: usize,
+    pub path_capacity: usize,
+}
+
+/// Keys (hashes) the settings menu's rows use.
+#[derive(Debug, Clone, Copy)]
+pub struct MenuKeys {
+    /// The tab layout of the title's own tabs with plain rows.
+    pub layout_default: u32,
+    /// Item templates: an on/off switch, a slider, a stepper whose value
+    /// text is the text of a key.
+    pub toggle: u32,
+    pub slider: u32,
+    pub stepper: u32,
+    /// The value conversion of a switch (on and off in the title's words).
+    pub on_off: u32,
+    /// Member names of a row: `Value`, `Index`, `RangeSize`, `Enabled`,
+    /// `CanRestoreDefault`.
+    pub value: u32,
+    pub index: u32,
+    pub range_size: u32,
+    pub enabled: u32,
+    pub can_restore: u32,
+}
+
 /// The streaming pager's entry points, which the layer's allocator
 /// (`larp_gpu::pager`) replaces whole: every call the rest of the title
 /// makes into the pager for memory, and the readback's destination, which
@@ -1275,6 +1480,7 @@ pub struct Hooks {
     /// The aim and speed vignette's two blocks (`apps/larp` `hooks.rs` `aim_vignette`).
     pub aim_vignette: Option<AimVignette>,
     pub population: Option<Population>,
+    pub settings_menu: Option<SettingsMenu>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2170,6 +2376,183 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[4],
         },
     }),
+    // Read in the image of this build (the settings menu's presenter, its
+    // tab list, its rows' builder and row classes); the same addresses were
+    // used live under this layer by an outside mod's native-menu rows
+    // (2026-12-12).
+    settings_menu: Some(SettingsMenu {
+        // push r15; push r14; push rsi.
+        text_resolve: Function { rva: 0xB8_5CF0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56], rip_relative: &[] },
+        text_missing: 0x678_D1BB,
+        // push rsi; push rdi; sub rsp, 58h.
+        tab_list_build: Function { rva: 0x23A_5590, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x58], rip_relative: &[] },
+        // push r15, r14, r12, rsi, rdi, rbp, rbx; sub rsp, 40h.
+        add_tab: Function {
+            rva: 0x23A_5790,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x40],
+            rip_relative: &[],
+        },
+        presenter: 0x78A_EF40,
+        // push r14; push rsi; push rdi; push rbx.
+        sections_finish: Function { rva: 0x239_E0A0, entry: &[0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
+        // push rsi; push rdi; push rbx; sub rsp, 20h.
+        section_get: Function { rva: 0x239_E120, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        // push r14; push rsi; push rdi; push rbx; sub rsp, 28h.
+        array_grow: Function {
+            rva: 0x22B_E480,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        // push rsi; sub rsp, 20h.
+        presenter_update: Function { rva: 0x23A_5BF0, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        // sub rsp, 38h; mov rax, r8 (each).
+        push_u8: Function { rva: 0x239_EEE0, entry: &[0x48, 0x83, 0xEC, 0x38, 0x4C, 0x89, 0xC0], rip_relative: &[] },
+        push_u32: Function { rva: 0x23A_38E0, entry: &[0x48, 0x83, 0xEC, 0x38, 0x4C, 0x89, 0xC0], rip_relative: &[] },
+        push_f32: Function { rva: 0x23A_3FA0, entry: &[0x48, 0x83, 0xEC, 0x38, 0x4C, 0x89, 0xC0], rip_relative: &[] },
+        bind_system: 0x9E2_4DA8,
+        // push rsi; push rdi; sub rsp, 58h.
+        restore_default: Function { rva: 0x23A_70B0, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x58], rip_relative: &[] },
+        // push rsi; sub rsp, 50h.
+        restore_all: Function { rva: 0x23A_6F10, entry: &[0x56, 0x48, 0x83, 0xEC, 0x50], rip_relative: &[] },
+        links: &[
+            Link { name: "the text lookup's empty string", at: 0xB8_5D2C, target: 0x678_D1BB },
+            Link { name: "a UI text's lookup jumps to the text lookup", at: 0xB8_56A9, target: 0xB8_5CF0 },
+            Link { name: "the menu's open stores the presenter", at: 0x23A_551C, target: 0x78A_EF40 },
+            Link { name: "the menu's open builds the tab list", at: 0x23A_5521, target: 0x23A_5590 },
+            Link { name: "the menu's close clears the presenter", at: 0x23A_5A00, target: 0x78A_EF40 },
+            Link { name: "the tab list's first tab", at: 0x23A_55FC, target: 0x23A_5790 },
+            Link { name: "the tab list's last tab", at: 0x23A_5703, target: 0x23A_5790 },
+            Link { name: "a tab's rows are finished", at: 0x239_D636, target: 0x239_E0A0 },
+            Link { name: "sections count their shown rows", at: 0x239_E0ED, target: 0x23A_0820 },
+            Link { name: "the u8 push reads the binding system", at: 0x239_EEEE, target: 0x9E2_4DA8 },
+            Link { name: "the u32 push reads the binding system", at: 0x23A_38EE, target: 0x9E2_4DA8 },
+            Link { name: "the f32 push reads the binding system", at: 0x23A_3FAE, target: 0x9E2_4DA8 },
+            Link { name: "the presenter's update lays the list out", at: 0x23A_5C09, target: 0x239_AC30 },
+            Link { name: "a section's rows grow", at: 0x239_E040, target: 0x22B_E480 },
+            Link { name: "a whole-number row pushes its value", at: 0x23A_4DB4, target: 0x23A_38E0 },
+            Link { name: "the menu's open copies the current block", at: 0x23A_54C1, target: 0x1D7_0750 },
+            Link { name: "the menu's open copies that into its working copy", at: 0x23A_54CD, target: 0x1D7_0750 },
+            Link { name: "the menu's close compares its working copy", at: 0x23A_59E4, target: 0x592_5AE0 },
+            Link { name: "the menu's close commits its working copy", at: 0x23A_59F0, target: 0x23A_5A50 },
+            Link { name: "the menu's discard copies the open copy back", at: 0x23A_7198, target: 0x1D7_0750 },
+            Link { name: "the settings app's messages call RESTORE DEFAULT", at: 0x131_D0A8, target: 0x23A_70B0 },
+            Link { name: "the settings app's messages call RESTORE ALL", at: 0x131_D0B8, target: 0x23A_6F10 },
+            Link { name: "an action of the settings app calls RESTORE DEFAULT", at: 0x235_0C9D, target: 0x23A_70B0 },
+            Link { name: "RESTORE DEFAULT walks to the focused row", at: 0x23A_7108, target: 0x239_AD40 },
+            Link { name: "RESTORE DEFAULT restores the focused row's node", at: 0x23A_7115, target: 0x232_0120 },
+            Link { name: "RESTORE ALL walks every section", at: 0x23A_6F60, target: 0x239_AFE0 },
+            Link { name: "the walk to the focused row walks every section", at: 0x239_AE9D, target: 0x239_AFE0 },
+        ],
+        pins: &[
+            // lea rdi, [rsi+708h]: the copy made at the open.
+            Pin { name: "the menu's open copy", at: 0x23A_54AF, bytes: &[0x48, 0x8D, 0xBE, 0x08, 0x07, 0x00, 0x00] },
+            // lea rcx, [rsi+10h]; mov rdx, rdi: the working copy, from it.
+            Pin { name: "the menu's working copy at its open", at: 0x23A_54C1, bytes: &[0x48, 0x8D, 0x4E, 0x10, 0x48, 0x89, 0xFA] },
+            // lea rcx, [rsi+10h]: the working copy compared at the close.
+            Pin { name: "the menu's working copy at its close", at: 0x23A_59D8, bytes: &[0x48, 0x8D, 0x4E, 0x10] },
+            // lea rsi, [rcx+10h]; lea rdx, [rcx+708h]: the discard.
+            Pin {
+                name: "the menu's discard",
+                at: 0x23A_7185,
+                bytes: &[0x48, 0x8D, 0x71, 0x10, 0x48, 0x8D, 0x91, 0x08, 0x07, 0x00, 0x00],
+            },
+            // mov edx, [rsi+1B70h]: RESTORE DEFAULT's focused row.
+            Pin { name: "RESTORE DEFAULT's focused row", at: 0x23A_70FD, bytes: &[0x8B, 0x96, 0x70, 0x1B, 0x00, 0x00] },
+            // mov ecx, [rsi+1224h]; mov rdx, [rsi+1228h]: the builder's sections (presenter + 0x1008 + 0x21C, + 0x220).
+            Pin {
+                name: "RESTORE ALL's sections",
+                at: 0x23A_6F4E,
+                bytes: &[0x8B, 0x8E, 0x24, 0x12, 0x00, 0x00, 0x48, 0x8B, 0x96, 0x28, 0x12, 0x00, 0x00],
+            },
+            // mov ecx, [rsi+21Ch]; mov rdx, [rsi+220h]: the walk to the focused row, over the builder's sections.
+            Pin {
+                name: "the walk's sections",
+                at: 0x239_AE88,
+                bytes: &[0x8B, 0x8E, 0x1C, 0x02, 0x00, 0x00, 0x48, 0x8B, 0x96, 0x20, 0x02, 0x00, 0x00],
+            },
+            // cmp byte [rdx+18h], 1: a section with a shown row.
+            Pin { name: "the walk takes sections with a shown row", at: 0x239_AEB9, bytes: &[0x80, 0x7A, 0x18, 0x01] },
+            // call [rax+40h] (slot 8); cmp byte [rdi+38h], 2: rows not hidden count.
+            Pin { name: "the walk counts rows not hidden", at: 0x239_B085, bytes: &[0xFF, 0x50, 0x40, 0x80, 0x7F, 0x38, 0x02] },
+        ],
+        row_classes: RowClasses {
+            switch: Vtable {
+                rva: 0x61C_AE80,
+                slots: &[
+                    0x239_F170, 0x23A_34A0, 0x238_1810, 0x23A_34D0, 0x23A_3510, 0x23A_3530, 0x22F_BBA0, 0x23A_39C0,
+                    0x23A_36D0, 0x23A_3B40, 0x23A_32A0, 0x23A_3910,
+                ],
+            },
+            whole: Vtable {
+                rva: 0x61C_ACA0,
+                slots: &[
+                    0x239_F170, 0x23A_34A0, 0x238_1C20, 0x23A_34D0, 0x23A_3510, 0x23A_3530, 0x22F_BBA0, 0x23A_4B80,
+                    0x23A_36D0, 0x23A_4D10, 0x23A_32A0, 0x23A_4AD0,
+                ],
+            },
+            float: Vtable {
+                rva: 0x61C_AE20,
+                slots: &[
+                    0x239_F170, 0x23A_34A0, 0x238_18E0, 0x23A_34D0, 0x23A_3510, 0x23A_3530, 0x22F_BBA0, 0x23A_3CF0,
+                    0x23A_36D0, 0x23A_3EA0, 0x23A_32A0, 0x23A_3C40,
+                ],
+            },
+            sub_08: Vtable { rva: 0x61C_5DF0, slots: &[0x239_F0A0, 0x239_ECA0, 0x42_6320, 0x1_CEF0, 0x239_ECB0] },
+            sub_10: Vtable {
+                rva: 0x61C_5E20,
+                slots: &[0x239_EFD0, 0x239_EB80, 0x222_1120, 0x239_EB90, 0x222_1120, 0x4810],
+            },
+        },
+        layout: MenuLayout {
+            presenter_tabs: 0xED8,
+            tabs_capacity: 0x18,
+            tabs_count: 0x1C,
+            tabs_items: 0x20,
+            tab_id: 0x30,
+            presenter_builder: 0x1008,
+            presenter_relayout: 0x1B8C,
+            presenter_focus: 0x1B70,
+            presenter_working: 0x10,
+            presenter_at_open: 0x708,
+            builder_sections_capacity: 0x218,
+            builder_sections_count: 0x21C,
+            builder_sections: 0x220,
+            builder_tab: 0x22C,
+            section_size: 0x20,
+            section_key: 0x10,
+            section_shown: 0x18,
+            row_priority: 0x18,
+            row_name: 0x1C,
+            row_description: 0x20,
+            row_template: 0x34,
+            row_state: 0x38,
+            row_enabled: 0x39,
+            row_can_restore: 0x3A,
+            row_converter: 0x58,
+            row_listener: 0x60,
+            row_value: 0x68,
+            row_size_switch: 0x70,
+            row_size_number: 0x80,
+            listener_slots: 0x50,
+            path_size: 0xD8,
+            path_length: 0x8,
+            path_elements: 0x10,
+            path_count: 0xD0,
+            path_capacity: 48,
+        },
+        keys: MenuKeys {
+            layout_default: 0xE4DF_46D5,
+            toggle: 0x21FD_55A2,
+            slider: 0x80F3_187A,
+            stepper: 0xE870_16BD,
+            on_off: 0x471B_54F1,
+            value: 0xF4E5_3011,
+            index: 0x3DBC_F2F4,
+            range_size: 0x3790_F4F2,
+            enabled: 0x769B_5CD3,
+            can_restore: 0x654F_7DF1,
+        },
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2456,5 +2839,137 @@ mod tests {
         assert_eq!(r.watermark, r.capacity + 0x12);
         assert_eq!(r.head_a, r.capacity + 0x14);
         assert_eq!(r.head_b, r.capacity + 0x16);
+    }
+
+    #[test]
+    fn settings_menu_table_is_consistent() {
+        let m = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.settings_menu)
+            .expect("the build's settings menu entry");
+        let functions = [
+            ("text_resolve", m.text_resolve),
+            ("tab_list_build", m.tab_list_build),
+            ("add_tab", m.add_tab),
+            ("sections_finish", m.sections_finish),
+            ("section_get", m.section_get),
+            ("array_grow", m.array_grow),
+            ("presenter_update", m.presenter_update),
+            ("push_u8", m.push_u8),
+            ("push_u32", m.push_u32),
+            ("push_f32", m.push_f32),
+            ("restore_default", m.restore_default),
+            ("restore_all", m.restore_all),
+        ];
+        let mut rvas: Vec<usize> = functions.iter().map(|(_, f)| f.rva).collect();
+        for (name, f) in functions {
+            // A detour displaces five bytes or more; none of these moves a RIP-relative operand.
+            assert!((5..=19).contains(&f.entry.len()), "{name}");
+            assert!(f.rip_relative.is_empty(), "{name}");
+        }
+        rvas.sort_unstable();
+        rvas.dedup();
+        assert_eq!(rvas.len(), functions.len());
+
+        // Every link ends after its four-byte displacement, and those that name a
+        // function or global of the table reach it.
+        for l in m.links {
+            assert!(l.at >= 4 && l.target != 0, "{}", l.name);
+        }
+        let reaches = |target: usize| m.links.iter().filter(|l| l.target == target).count();
+        assert!(reaches(m.text_missing) >= 1);
+        assert!(reaches(m.text_resolve.rva) >= 1);
+        assert_eq!(reaches(m.presenter), 2, "stored at the open, cleared at the close");
+        assert!(reaches(m.tab_list_build.rva) >= 1 && reaches(m.add_tab.rva) >= 1);
+        assert!(reaches(m.sections_finish.rva) >= 1 && reaches(m.array_grow.rva) >= 1);
+        assert_eq!(reaches(m.bind_system), 3, "each push helper");
+        let mut ats: Vec<usize> = m.links.iter().map(|l| l.at).collect();
+        ats.sort_unstable();
+        ats.dedup();
+        assert_eq!(ats.len(), m.links.len());
+
+        // The menu's copies of the block: each a whole block, the one after the
+        // other; the pins hold their displacements (disp32 0x708, disp8 0x10).
+        let l = m.layout;
+        assert_eq!(
+            l.presenter_at_open - l.presenter_working,
+            crate::settings::BLOCK_SIZE
+        );
+        assert!(m.pins.iter().all(|p| !p.bytes.is_empty()));
+        let has = |p: &Pin, b: &[u8]| p.bytes.windows(b.len()).any(|w| w == b);
+        assert_eq!(
+            m.pins
+                .iter()
+                .filter(|p| has(p, &(l.presenter_at_open as u32).to_le_bytes()))
+                .count(),
+            2
+        );
+        assert_eq!(
+            m.pins
+                .iter()
+                .filter(|p| has(p, &[0x8D, 0x4E, l.presenter_working as u8]))
+                .count(),
+            2
+        );
+        assert_eq!(
+            m.links.iter().filter(|k| k.target == 0x1D7_0750).count(),
+            3,
+            "two copies at the open, one at the discard"
+        );
+
+        // The row classes: 10 slots and the listener's 2; slot 0 of each the same
+        // pool free, slots 1, 3-6 and the listener's slot 0 shared.
+        let c = m.row_classes;
+        for vt in [c.switch, c.whole, c.float] {
+            assert_eq!(vt.slots.len(), 12);
+            assert_eq!(vt.slots[0], c.switch.slots[0]);
+            for i in [1, 3, 4, 5, 6, 8, 10] {
+                assert_eq!(vt.slots[i], c.switch.slots[i], "slot {i}");
+            }
+        }
+        assert_eq!(c.sub_08.slots.len(), 5);
+        assert_eq!(c.sub_10.slots.len(), 6);
+        // The whole-number row's slot 9 is the one whose push of its value is linked.
+        assert!(m.links.iter().any(|l| l.target == m.push_u32.rva && l.at > c.whole.slots[9] && l.at < c.whole.slots[9] + 0x100));
+
+        let l = m.layout;
+        assert_eq!(l.listener_slots, 10 * 8);
+        assert_eq!(l.row_listener + 8, l.row_value);
+        assert!(l.row_value + 6 <= l.row_size_switch);
+        assert!(l.row_value + 6 * 4 <= l.row_size_number);
+        for at in [l.row_priority, l.row_name, l.row_description, l.row_template, l.row_converter] {
+            assert!(at + 4 <= l.row_listener);
+        }
+        assert!(l.row_state < l.row_enabled && l.row_enabled < l.row_can_restore);
+        assert_eq!(l.tabs_capacity + 4, l.tabs_count);
+        assert_eq!(l.builder_sections_capacity + 4, l.builder_sections_count);
+        assert_eq!(l.builder_sections_count + 4, l.builder_sections);
+        assert!(l.section_key + 4 <= l.section_size);
+        assert_eq!(l.path_elements + 4 * l.path_capacity, l.path_count);
+        assert!(l.path_count + 4 <= l.path_size);
+
+        // The restore handlers' pins hold the offsets the detours read: the
+        // focused row, the builder's sections from the presenter and from the
+        // builder, a section's shown byte, a row's state and its slot 8.
+        let pin = |name: &str| m.pins.iter().find(|p| p.name.contains(name)).unwrap().bytes;
+        let disp32 = |v: usize| (v as u32).to_le_bytes();
+        let has = |b: &[u8], w: &[u8]| b.windows(w.len()).any(|x| x == w);
+        assert!(has(pin("RESTORE DEFAULT's focused row"), &disp32(l.presenter_focus)));
+        let all = pin("RESTORE ALL's sections");
+        assert!(has(all, &disp32(l.presenter_builder + l.builder_sections_count)));
+        assert!(has(all, &disp32(l.presenter_builder + l.builder_sections)));
+        let walk = pin("the walk's sections");
+        assert!(has(walk, &disp32(l.builder_sections_count)) && has(walk, &disp32(l.builder_sections)));
+        assert_eq!(pin("sections with a shown row")[2] as usize, l.section_shown);
+        let rows = pin("rows not hidden");
+        assert_eq!((rows[2] as usize, rows[5] as usize), (8 * 8, l.row_state));
+        assert!(l.section_shown < l.section_key || l.section_shown >= l.section_key + 4);
+        for f in [m.restore_default, m.restore_all] {
+            assert!(m.links.iter().filter(|k| k.target == f.rva).count() >= 1);
+        }
+
+        let k = m.keys;
+        let mut keys = [k.toggle, k.slider, k.stepper, k.value, k.index, k.range_size, k.enabled, k.can_restore];
+        keys.sort_unstable();
+        assert!(keys.windows(2).all(|w| w[0] != w[1]));
     }
 }

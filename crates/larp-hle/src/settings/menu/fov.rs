@@ -91,7 +91,7 @@ pub(super) fn adjust(s: &mut State, o: usize, index: usize, act: u32) {
         if let Some(slider) = &mut s.menu.slider {
             slider.dragging = false;
         }
-        change(s, o, pick(index));
+        change(s, o, pick(index), "menu");
     } else if act & DOWN != 0 {
         preview(s, o, 0);
     } else if act & LEFT != 0 {
@@ -212,6 +212,12 @@ mod tests {
                 queued: None,
                 title: None,
                 env: None,
+                put: None,
+                current: None,
+                copies: None,
+                syncing: None,
+                sync: false,
+                changed: 0,
             }],
             menu: Menu {
                 open: true,
@@ -220,6 +226,8 @@ mod tests {
             manager: None,
             live: false,
             applied: false,
+            to_copies: Vec::new(),
+            generation: 0,
         };
         ours(def.target, s.opts[0].written());
         assert_eq!(first_person_fov(), Some(91.0));

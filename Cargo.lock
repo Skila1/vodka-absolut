@@ -223,6 +223,7 @@ dependencies = [
  "larp-gpu",
  "larp-hle",
  "larp-loader",
+ "larp-nativemenu",
  "larp-pe",
  "larp-shader",
  "larp-tracy",
@@ -318,6 +319,18 @@ dependencies = [
  "larp-pe",
  "larp-tracy",
  "thiserror",
+ "tracing",
+ "windows-sys",
+]
+
+[[package]]
+name = "larp-nativemenu"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "larp-game",
+ "larp-hle",
+ "larp-loader",
  "tracing",
  "windows-sys",
 ]

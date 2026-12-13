@@ -28,6 +28,7 @@ clap.workspace = true
 walkdir.workspace = true
 larp-tracy.workspace = true
 larp-ultrawide.workspace = true
+larp-nativemenu.workspace = true
 tracing.workspace = true
 
 [features]
