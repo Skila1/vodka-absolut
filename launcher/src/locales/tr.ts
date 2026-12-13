@@ -1056,5 +1056,10 @@ export default {
   "{0}/{1} Verified": "{0}/{1} doğrulandı",
   "{0}/{1} runtimes verified": "{0}/{1} bileşen doğrulandı",
   "−1 Level": "−1 seviye",
-  "−2 Levels": "−2 seviye"
+  "−2 Levels": "−2 seviye",
+  "Not needed on this GPU": "Bu GPU için gerekli değil",
+  "Not needed on this GPU. Native DLSS Multi Frame Generation is already supported.": "Bu GPU için gerekli değil. Yerleşik DLSS Çoklu Kare Oluşturma zaten destekleniyor.",
+  "NVIDIA Streamline Required": "NVIDIA Streamline Gerekli",
+  "Install NVIDIA Streamline for native DLSS Frame Generation.": "Yerleşik DLSS Kare Oluşturma için NVIDIA Streamline kurun.",
+  "Install Streamline": "Streamline Kur",
 } satisfies Record<string, string>

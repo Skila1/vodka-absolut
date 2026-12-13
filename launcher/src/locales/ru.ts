@@ -1316,5 +1316,10 @@ export default {
   "{0}/{1} Verified": "Проверено {0}/{1}",
   "{0}/{1} runtimes verified": "Проверено компонентов: {0}/{1}",
   "−1 Level": "−1 уровень",
-  "−2 Levels": "−2 уровня"
+  "−2 Levels": "−2 уровня",
+  "Not needed on this GPU": "Не требуется для этой видеокарты",
+  "Not needed on this GPU. Native DLSS Multi Frame Generation is already supported.": "Не требуется для этой видеокарты. Нативная многокадровая генерация DLSS уже поддерживается.",
+  "NVIDIA Streamline Required": "Требуется NVIDIA Streamline",
+  "Install NVIDIA Streamline for native DLSS Frame Generation.": "Установите NVIDIA Streamline для нативной генерации кадров DLSS.",
+  "Install Streamline": "Установить Streamline",
 } satisfies Record<string, string>

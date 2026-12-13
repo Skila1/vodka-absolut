@@ -1056,5 +1056,10 @@ export default {
   "{0}/{1} Verified": "تم التحقق من {0}/{1}",
   "{0}/{1} runtimes verified": "مكونات التشغيل التي تم التحقق منها: {0}/{1}",
   "−1 Level": "خفض مستوى واحد",
-  "−2 Levels": "خفض مستويين"
+  "−2 Levels": "خفض مستويين",
+  "Not needed on this GPU": "غير مطلوب على بطاقة الرسومات هذه",
+  "Not needed on this GPU. Native DLSS Multi Frame Generation is already supported.": "غير مطلوب على بطاقة الرسومات هذه. توليد الإطارات المتعددة DLSS الأصلي مدعوم بالفعل.",
+  "NVIDIA Streamline Required": "مطلوب NVIDIA Streamline",
+  "Install NVIDIA Streamline for native DLSS Frame Generation.": "ثبّت NVIDIA Streamline لتوليد الإطارات الأصلي بتقنية DLSS.",
+  "Install Streamline": "تثبيت Streamline",
 } satisfies Record<string, string>

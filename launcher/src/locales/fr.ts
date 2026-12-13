@@ -1304,5 +1304,10 @@ export default {
   "{0}/{1} runtimes verified": "{0}/{1} composants vérifiés",
   "{0}: {1} PC Setup {2} not applied yet ({3}). Apply them below and try again.": "{0} : {1} correctif(s) de Configuration PC {2} pas encore appliqué(s) ({3}). Appliquez-les ci-dessous puis réessayez.",
   "−1 Level": "−1 niveau",
-  "−2 Levels": "−2 niveaux"
+  "−2 Levels": "−2 niveaux",
+  "Not needed on this GPU": "Inutile sur ce GPU",
+  "Not needed on this GPU. Native DLSS Multi Frame Generation is already supported.": "Inutile sur ce GPU. La génération multi-images DLSS native est déjà prise en charge.",
+  "NVIDIA Streamline Required": "NVIDIA Streamline requis",
+  "Install NVIDIA Streamline for native DLSS Frame Generation.": "Installez NVIDIA Streamline pour la génération d’images DLSS native.",
+  "Install Streamline": "Installer Streamline",
 } satisfies Record<string, string>

@@ -1257,5 +1257,10 @@ export default {
   "{0}/{1} runtimes verified": "已校验 {0}/{1} 项运行库",
   "{0}: {1} PC Setup {2} not applied yet ({3}). Apply them below and try again.": "{0}：「电脑检查」中还有 {1} 项修复{2}尚未应用（{3}）。请在下方应用后重试。",
   "−1 Level": "降低 1 级",
-  "−2 Levels": "降低 2 级"
+  "−2 Levels": "降低 2 级",
+  "Not needed on this GPU": "此 GPU 无需安装",
+  "Not needed on this GPU. Native DLSS Multi Frame Generation is already supported.": "此 GPU 无需安装。已原生支持 DLSS 多帧生成。",
+  "NVIDIA Streamline Required": "需要 NVIDIA Streamline",
+  "Install NVIDIA Streamline for native DLSS Frame Generation.": "安装 NVIDIA Streamline 以启用原生 DLSS 帧生成。",
+  "Install Streamline": "安装 Streamline",
 } satisfies Record<string, string>

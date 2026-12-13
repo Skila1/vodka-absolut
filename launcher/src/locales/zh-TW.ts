@@ -1301,5 +1301,10 @@ export default {
   "{0}: {1} PC Setup fixes are not applied yet ({2}). Apply them below and try again.": "{0}：還有 {1} 項電腦檢查修復尚未應用（{2}）。請在下方應用後重試。",
   "{0}: {1} PC Setup {2} not applied yet ({3}). Apply them below and try again.": "{0}：「電腦設定」中還有 {1} 項修復{2}尚未套用（{3}）。請在下方套用後再試一次。",
   "−1 Level": "降低 1 級",
-  "−2 Levels": "降低 2 級"
+  "−2 Levels": "降低 2 級",
+  "Not needed on this GPU": "此 GPU 無需安裝",
+  "Not needed on this GPU. Native DLSS Multi Frame Generation is already supported.": "此 GPU 無需安裝。已原生支援 DLSS 多影格生成。",
+  "NVIDIA Streamline Required": "需要 NVIDIA Streamline",
+  "Install NVIDIA Streamline for native DLSS Frame Generation.": "安裝 NVIDIA Streamline 以啟用原生 DLSS 影格生成。",
+  "Install Streamline": "安裝 Streamline",
 } satisfies Record<string, string>

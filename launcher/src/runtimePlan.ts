@@ -13,6 +13,20 @@ export function vendor(gpu?: Hardware): 'nvidia' | 'amd' | 'intel' | 'unknown' {
   return 'unknown'
 }
 
+/**
+ * NVIDIA Blackwell (GeForce RTX 50 series / RTX PRO Blackwell, PCI device IDs
+ * from 0x2B00) supports DLSS Multi Frame Generation natively via Streamline and
+ * does not need the legacy RTX 20/30/40 MFG-Unlocker DLL.
+ */
+export function hasNativeDlssMfg(gpu?: Hardware): boolean {
+  if (vendor(gpu) !== 'nvidia') return false
+  if (typeof gpu?.deviceId === 'number' && gpu.deviceId > 0) {
+    return gpu.deviceId >= 0x2b00
+  }
+  const name = gpu?.gpu ?? ''
+  return /\bRTX\s*50[5-9]\d\b|\bBlackwell\b/i.test(name)
+}
+
 interface Selection {
   upscaler: string
   generator: string
@@ -25,6 +39,7 @@ interface Selection {
 export function runtimePlan(packages: Package[], gpu: Hardware | undefined, selected: Selection) {
   const target = vendor(gpu)
   const rtx = target === 'nvidia'
+  const nativeMfg = hasNativeDlssMfg(gpu)
   const automatic = rtx ? 'dlss' : 'fsr'
   const provider = (value: string) =>
     value === 'default' || (!rtx && value === 'dlss') ? automatic : value
@@ -40,7 +55,7 @@ export function runtimePlan(packages: Package[], gpu: Hardware | undefined, sele
     wanted.add(fg)
     if (fg === 'dlss') {
       wanted.add('streamline')
-      if (selected.unlocker) wanted.add('mfg')
+      if (selected.unlocker && !nativeMfg) wanted.add('mfg')
     }
   }
   const recommended = packages.filter(pkg => wanted.has(pkg.id))
