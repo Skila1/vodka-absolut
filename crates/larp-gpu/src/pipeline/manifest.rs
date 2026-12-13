@@ -154,6 +154,28 @@ const RUNTIME_ONLY: &[&str] = &[
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
+/// Nor do these folders and files, which say where larp keeps or finds
+/// things outside the title's pipelines: its data, its cache (the blobs'
+/// folder is in the identity as the folder itself), captures, the input
+/// script, the mouse and keyboard bindings, and the upscaler, frame
+/// generation and pad libraries. The launcher sets most of them to folders
+/// of its install, so a change to one of them threw the manifest away. Not
+/// `LARP_SHADER_REPLACE`, whose replacements a description is made from,
+/// nor `LARP_GAME_DIR`, the title itself, nor `LARP_MFG_UNLOCKER`, a DLL
+/// loaded into the process. From larp #3899.
+const PLACES: [&str; 11] = [
+    "LARP_DATA_DIR",
+    "LARP_CACHE_DIR",
+    "LARP_CAPTURE",
+    "LARP_INPUT_SCRIPT",
+    "LARP_MNK_BINDINGS",
+    "LARP_DLSS_PATH",
+    "LARP_FSR_PATH",
+    "LARP_XESS_PATH",
+    "LARP_STREAMLINE_DIR",
+    "LARP_SDL_PATH",
+    "LARP_DLSS_INT8_DIR",
+];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -653,6 +675,7 @@ fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
     (key.starts_with("LARP_") || key.starts_with("VKD3D_"))
         && !RUNTIME_ONLY.contains(&key.as_str())
+        && !PLACES.contains(&key.as_str())
         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
 }
 
@@ -780,6 +803,105 @@ mod tests {
         }
         for knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
+        }
+        for place in PLACES {
+            assert!(!affects_blobs(OsStr::new(place)), "{place}");
+            assert!(
+                !larp_shader::SWITCHES.contains(&place),
+                "{place} is a translation switch"
+            );
+        }
+    }
+
+    /// The identity of [`parts`] with `vars` beside its own variable, taken
+    /// through [`blob_env`] as a run's environment is.
+    fn identity_with(vars: &[(&str, &str)]) -> [u8; IDENTITY] {
+        let mut p = parts();
+        p.env = blob_env(
+            [("LARP_X", "1")]
+                .iter()
+                .chain(vars)
+                .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        );
+        p.identity()
+    }
+
+    /// The launcher's toggles that only change presenting, the overlay,
+    /// input or the store keep the manifest: "Allow tearing" off once
+    /// described every pipeline again.
+    #[test]
+    fn launcher_toggles_keep_the_warm_manifest() {
+        let base = identity_with(&[]);
+        let bytes = encode(&base, vec![(name(1), name(2))]);
+        let toggles = [
+            ("LARP_NO_TEARING", "1"),
+            ("LARP_PERF_OVERLAY", "mini"),
+            ("LARP_OVERLAY_THEME", "accent=#ff0000"),
+            ("LARP_DS_TRIGGERS", "0"),
+            ("LARP_DS_TRIGGER_STRENGTH", "weak"),
+            ("LARP_DS_HAPTICS", "0"),
+            ("LARP_DS_LIGHTBAR", "255,0,0"),
+            ("LARP_DSTORAGE_CACHE_GB", "64"),
+            ("LARP_DLSS_PRESET", "J"),
+            ("LARP_OWNED", "9NBLGGH4R315"),
+        ];
+        let changed: Vec<&str> = toggles
+            .iter()
+            .filter(|&&(key, value)| {
+                let entries = decode(&bytes, &identity_with(&[(key, value)]));
+                entries.and_then(|e| e.get(&name(1)).copied()) != Some(name(2))
+            })
+            .map(|&(key, _)| key)
+            .collect();
+        assert!(
+            changed.is_empty(),
+            "these changed the identity: {changed:?}"
+        );
+        assert_eq!(identity_with(&toggles), base, "all of them at once");
+    }
+
+    /// Where larp keeps its data, captures and input files, and where it
+    /// finds the upscaler, frame generation and pad libraries, change no
+    /// description (after larp #3899).
+    #[test]
+    fn moving_larps_own_folders_keeps_the_warm_manifest() {
+        let base = identity_with(&[]);
+        let moved = identity_with(&[
+            ("LARP_DATA_DIR", "D:\\runs\\a\\data"),
+            ("LARP_CACHE_DIR", "D:\\runs\\a\\cache"),
+            ("LARP_CAPTURE", "\"D:\\runs\\a\\cap\""),
+            ("LARP_INPUT_SCRIPT", "D:\\runs\\a\\pad.txt"),
+            ("LARP_MNK_BINDINGS", "D:\\runs\\a\\bindings.ini"),
+            ("LARP_DLSS_PATH", "D:\\dlss"),
+            ("LARP_FSR_PATH", "D:\\fsr"),
+            ("LARP_XESS_PATH", "D:\\xess"),
+            ("LARP_STREAMLINE_DIR", "D:\\sl"),
+            ("LARP_SDL_PATH", "D:\\sdl"),
+            ("LARP_DLSS_INT8_DIR", "D:\\int8"),
+        ]);
+        assert_eq!(moved, base);
+    }
+
+    /// What does change a description still changes the identity, and only
+    /// whole names are left out.
+    #[test]
+    fn description_inputs_still_change_the_identity() {
+        let base = identity_with(&[]);
+        for (key, value) in [
+            ("LARP_RESOLUTION", "2560x1600"),
+            ("LARP_ULTRAWIDE", "1"),
+            ("LARP_SHADER_REPLACE", "D:\\r"),
+            ("LARP_GAME_DIR", "D:\\title"),
+            ("LARP_MIP_BIAS", "auto"),
+            ("LARP_MFG_UNLOCKER", "D:\\mfg.dll"),
+            ("LARP_NO_TEARINGX", "1"),
+            ("LARP_CAPTURE_WORLD", "1"),
+        ] {
+            assert_ne!(
+                identity_with(&[(key, value)]),
+                base,
+                "{key} left the identity"
+            );
         }
     }
 
