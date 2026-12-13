@@ -203,6 +203,8 @@ pub fn install_for(blake3_hex: &str, base: usize) {
         tracing::info!("mouse aiming: through the right stick (no look hook for this build)");
         return;
     }
+    let ads = set_ads_multiplier(aim.ads.unwrap_or(1.0));
+    tracing::info!(ads_sensitivity = ads, "mouse aiming: AdsSensitivity (the look's multiplier while aiming on foot)");
     // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
     unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) };
 }
@@ -304,13 +306,15 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         return;
     }
 
-    let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed));
     // SAFETY: these are the two look scales in the live LookInputBlock.
     let zoom = |at: usize| {
         let z = unsafe { (block as *const u8).add(at).cast::<f32>().read_unaligned() };
         if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
     };
     let (sx, sy) = (zoom(0x30), zoom(0x34));
+    let (aim, ads) = (aiming(), ads_multiplier());
+    log_aim_state(aim, sx, ads);
+    let sens = look_sensitivity(f32::from_bits(SENS_BITS.load(Ordering::Relaxed)), aim, ads);
     let inv_y = INVERT_Y.load(Ordering::Relaxed);
     let scale = [sens * sx, if inv_y { sens * sy } else { -sens * sy }];
     let (dx, dy) = take_delta(block as usize, now_ms, scale);
@@ -476,6 +480,84 @@ pub(crate) fn set_sensitivity(rad: f32) -> f32 {
     let clamped = if rad.is_finite() { rad } else { DEFAULT_SENS }.clamp(0.00005, 0.05);
     SENS_BITS.store(clamped.to_bits(), Ordering::Relaxed);
     clamped
+}
+
+/// `AdsSensitivity`: the look's multiplier while aiming on foot (the
+/// bindings' aim, left trigger, held: weapons, scopes, binoculars); 1 is
+/// none. Kept as bits, 0 for 1.
+static ADS_BITS: AtomicU32 = AtomicU32::new(0);
+/// Aiming on foot at the last pad poll, and when that poll was (µs).
+static AIMING: AtomicBool = AtomicBool::new(false);
+static AIMING_US: AtomicU64 = AtomicU64::new(0);
+/// A pad poll older than this no longer tells whether the player aims.
+const AIMING_STALE_US: u64 = 250_000;
+/// `AdsSensitivity`'s range.
+pub(crate) const ADS_MIN: f32 = 0.1;
+pub(crate) const ADS_MAX: f32 = 2.0;
+
+fn clamp_ads(m: f32) -> f32 {
+    if m.is_finite() { m.clamp(ADS_MIN, ADS_MAX) } else { 1.0 }
+}
+
+/// The live `AdsSensitivity` multiplier.
+pub(crate) fn ads_multiplier() -> f32 {
+    match ADS_BITS.load(Ordering::Relaxed) {
+        0 => 1.0,
+        bits => f32::from_bits(bits),
+    }
+}
+
+/// Sets the live `AdsSensitivity` multiplier (clamped to `0.1..=2.0`).
+pub(crate) fn set_ads_multiplier(m: f32) -> f32 {
+    let clamped = clamp_ads(m);
+    ADS_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    clamped
+}
+
+/// Scales the live `AdsSensitivity` by `factor` and returns the new value.
+pub(crate) fn adjust_ads_multiplier(factor: f32) -> f32 {
+    set_ads_multiplier(ads_multiplier() * factor)
+}
+
+/// The pad poll's word on aiming (on foot, the bindings' aim held).
+pub(crate) fn set_aiming(on: bool) {
+    AIMING.store(on, Ordering::Relaxed);
+    AIMING_US.store(now_us(), Ordering::Relaxed);
+}
+
+/// Whether the player aims on foot now (by a recent pad poll).
+pub(crate) fn aiming() -> bool {
+    AIMING.load(Ordering::Relaxed)
+        && now_us().saturating_sub(AIMING_US.load(Ordering::Relaxed)) < AIMING_STALE_US
+}
+
+/// The radians per count the look applies: `AimSensitivity`, times
+/// `AdsSensitivity` while aiming.
+fn look_sensitivity(base: f32, aiming: bool, ads: f32) -> f32 {
+    if aiming { base * ads } else { base }
+}
+
+/// Logs aiming's changes and, while aiming, changes of the camera's own zoom
+/// scale past 10% (a scope or binoculars zooming), up to a cap a run.
+fn log_aim_state(aiming: bool, zoom: f32, ads: f32) {
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    static LAST: std::sync::Mutex<(bool, f32)> = std::sync::Mutex::new((false, 1.0));
+    const MAX_LINES: u32 = 400;
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let zoom_moved = aiming && (zoom - last.1).abs() > 0.1 * last.1.max(0.02);
+    if aiming == last.0 && !zoom_moved {
+        return;
+    }
+    *last = (aiming, zoom);
+    drop(last);
+    if LOGGED.fetch_add(1, Ordering::Relaxed) < MAX_LINES {
+        tracing::info!(
+            aiming,
+            zoom_scale = zoom,
+            ads_sensitivity = ads,
+            "mouse aiming: aim state (AdsSensitivity applies while aiming on foot)"
+        );
+    }
 }
 
 /// Updates live vertical look inversion (`InvertY`).
@@ -1826,6 +1908,18 @@ unsafe fn install_menus(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::{AtomicPair, MouseOwner, mouse_owner, rect_inside, registered_raw_devices, share_latched, window_class};
+    use super::{ADS_MAX, ADS_MIN, clamp_ads, look_sensitivity};
+
+    #[test]
+    fn ads_multiplies_the_look_only_while_aiming() {
+        let base = 0.002_f32;
+        assert_eq!(look_sensitivity(base, false, 0.5), base);
+        assert_eq!(look_sensitivity(base, true, 0.5), base * 0.5);
+        assert_eq!(look_sensitivity(base, true, 1.0), base);
+        assert_eq!(clamp_ads(0.0), ADS_MIN);
+        assert_eq!(clamp_ads(5.0), ADS_MAX);
+        assert_eq!(clamp_ads(f32::NAN), 1.0);
+    }
 
     #[test]
     fn slow_camera_ticks_still_receive_recent_motion() {

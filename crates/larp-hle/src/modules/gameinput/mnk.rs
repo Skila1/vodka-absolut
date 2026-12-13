@@ -285,19 +285,21 @@ pub(crate) fn menu_open() -> bool {
 
 /// The native look's settings (`crate::mouselook`): `NativeAim` (1, or 0
 /// for the right stick only), `AimSensitivity` (radians per mouse count,
-/// unset: 0.0015), `InvertY` (0 or 1) and `MenuMouse` (1, or 0 for the
+/// unset: 0.0015), `AdsSensitivity` (its multiplier while aiming on foot,
+/// 0.1 to 2, unset: 1), `InvertY` (0 or 1) and `MenuMouse` (1, or 0 for the
 /// pad's way on menus and the map).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AimSettings {
     pub native: bool,
     pub sensitivity: Option<f32>,
+    pub ads: Option<f32>,
     pub invert_y: bool,
     pub menus: bool,
 }
 
 impl Default for AimSettings {
     fn default() -> Self {
-        Self { native: true, sensitivity: None, invert_y: false, menus: true }
+        Self { native: true, sensitivity: None, ads: None, invert_y: false, menus: true }
     }
 }
 
@@ -444,9 +446,11 @@ const DEFAULT_BINDINGS_INI: &str = "\
 # Save to reload bindings while playing, or use F10 -> Controls.
 # Restart to change Enabled, NativeAim, MenuMouse or prompt icons.
 # Live hotkeys: F5 = on-foot mode, F6 = cursor lock, F8 = auto-center, [/] = AimSensitivity
+# ([/] while aiming = AdsSensitivity, the look's multiplier while aiming on foot: weapons, scopes, binoculars)
 Sensitivity = 0.135
 NativeAim = 1
 AimSensitivity = 0.0015
+AdsSensitivity = 1.0
 InvertY = 0
 MenuMouse = 1
 Prompts = auto
@@ -922,6 +926,18 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
             );
             continue;
         }
+        if out.eq_ignore_ascii_case("AdsSensitivity") {
+            b.aim.ads = Some(
+                input
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|s| s.is_finite() && *s > 0.0)
+                    .ok_or_else(err)?
+                    .clamp(crate::mouselook::ADS_MIN, crate::mouselook::ADS_MAX),
+            );
+            continue;
+        }
         if out.eq_ignore_ascii_case("NativeAim") {
             b.aim.native = flag(input).ok_or_else(err)?;
             continue;
@@ -1288,6 +1304,7 @@ impl LiveStore {
         if b.aim.sensitivity != snapshot.aim.sensitivity {
             crate::mouselook::set_sensitivity(b.aim.sensitivity.unwrap_or(DEFAULT_AIM_SENSITIVITY));
         }
+        crate::mouselook::set_ads_multiplier(b.aim.ads.unwrap_or(1.0));
         crate::mouselook::set_invert_y(b.aim.invert_y);
         crate::vehicle::set_keyboard_driving(b.vehicle.keyboard_driving);
         crate::vehicle::set_auto_center_mode(b.vehicle.auto_center);
@@ -1580,6 +1597,11 @@ fn step_aim_sensitivity(factor: f32) -> Result<PathBuf, String> {
         let next = (current.clamp(0.00005, 0.05) * factor).clamp(0.00005, 0.05);
         Ok(upsert_ini_key(text, "AimSensitivity", &["MouseSensitivity"], &next.to_string()))
     })
+}
+
+pub(crate) fn set_ads_sensitivity(mult: f32) -> Result<PathBuf, String> {
+    let clamped = if mult.is_finite() { mult } else { 1.0 }.clamp(crate::mouselook::ADS_MIN, crate::mouselook::ADS_MAX);
+    mutate_key("AdsSensitivity", &[], &format!("{clamped:.3}"))
 }
 
 pub(crate) fn stick_sensitivity() -> f32 {
@@ -1951,6 +1973,12 @@ impl Mouse {
         self.pos_stick = [x, y];
         self.stick = [x, y];
     }
+}
+
+/// Whether `AdsSensitivity` applies: in the world, on foot, off the weapon
+/// wheel, with the bindings' aim held.
+fn aiming_on_foot(in_world: bool, on_foot: bool, radial_wheel: bool, aim_held: bool) -> bool {
+    in_world && on_foot && !radial_wheel && aim_held
 }
 
 fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
@@ -2442,6 +2470,9 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
     let cinematic = driving && any_cinematic;
     let (sprint_buttons, sprint_tap_release) =
         lock_sprint().sample(b, held, ui == UiMode::None && !driving && seat != Seat::AircraftPilot, now);
+    // Aiming on foot (weapons, scopes, binoculars): the bindings' aim (left
+    // trigger) held in the world, out of any vehicle and off the weapon wheel.
+    crate::mouselook::set_aiming(aiming_on_foot(in_world, actual_seat == Seat::None, radial_wheel, aiming));
 
     let quick_nav = b.buttons.iter().any(|&(vk, bit)| bit == DOWN && vk != 0 && held(vk));
     let gameplay = in_world && !radial_wheel && !quick_nav
@@ -2810,6 +2841,15 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
                         let next = crate::vehicle::cycle_auto_center();
                         let _ = set_vehicle_auto_center_mode(next);
                     }
+                    // While aiming, [ and ] set the aim's own multiplier.
+                    0xDB | 0xDD if crate::mouselook::captured() && crate::mouselook::aiming() => {
+                        let factor = if wparam == 0xDB { 1.0 / 1.15 } else { 1.15 };
+                        let ads = crate::mouselook::adjust_ads_multiplier(factor);
+                        match set_ads_sensitivity(ads) {
+                            Ok(_) => tracing::info!(ads_sensitivity = ads, "mouse and keyboard: AdsSensitivity adjusted ([/] while aiming)"),
+                            Err(error) => tracing::warn!(%error, "mouse and keyboard: could not save AdsSensitivity"),
+                        }
+                    }
                     0xDB | 0xDD if crate::mouselook::captured() => {
                         let factor = if wparam == 0xDB { 1.0 / 1.15 } else { 1.15 };
                         match step_aim_sensitivity(factor) {
@@ -2874,6 +2914,26 @@ mod tests {
         for file in ["A = none", "Focus = off", "Headlights = H"] {
             assert!(parse(file).unwrap().buttons.is_empty());
         }
+    }
+
+    #[test]
+    fn ads_sensitivity_parses_clamps_and_defaults() {
+        assert_eq!(parse(DEFAULT_BINDINGS_INI).unwrap().aim.ads, Some(1.0));
+        assert_eq!(parse("MoveUp = W\n").unwrap().aim.ads, None, "unset: no multiplier");
+        assert_eq!(parse("AdsSensitivity = 0.45\n").unwrap().aim.ads, Some(0.45));
+        assert_eq!(parse("AdsSensitivity = 0.01\n").unwrap().aim.ads, Some(crate::mouselook::ADS_MIN));
+        assert_eq!(parse("AdsSensitivity = 9\n").unwrap().aim.ads, Some(crate::mouselook::ADS_MAX));
+        assert!(parse("AdsSensitivity = -1\n").is_err());
+        assert!(parse("AdsSensitivity = abc\n").is_err());
+    }
+
+    #[test]
+    fn ads_applies_only_on_foot_in_the_world_off_the_wheel_while_aiming() {
+        assert!(aiming_on_foot(true, true, false, true));
+        assert!(!aiming_on_foot(true, true, false, false), "not aiming");
+        assert!(!aiming_on_foot(true, false, false, true), "in a vehicle");
+        assert!(!aiming_on_foot(false, true, false, true), "on a menu or the map");
+        assert!(!aiming_on_foot(true, true, true, true), "weapon wheel open");
     }
 
     #[test]
