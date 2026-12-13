@@ -31,7 +31,7 @@ mod menu;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
@@ -176,6 +176,20 @@ pub fn first_person_fov() -> Option<f32> {
     let degrees = FIRST_PERSON_FOV.load(Ordering::Relaxed);
     (degrees != 0).then_some(f32::from(degrees))
 }
+/// The title's settings manager update's condition was hooked: a change
+/// made while the title runs takes effect at once, and [`asking`] runs
+/// every frame (the LOD scale's hold rides on it).
+static LIVE: AtomicBool = AtomicBool::new(false);
+/// The world LOD scale the layer asked for, as f32 bits (`0` = nothing
+/// asked): the title's LOD start-up stores 1.0 over it and a subsystem init
+/// 0.0, and its per-frame consumer divides by it, so [`lod_scale_once`]
+/// puts the asked value back (larpcity/larp#1937).
+static LOD_WANT: AtomicU32 = AtomicU32::new(0);
+/// Where the title keeps that scale in the image (the table's global; `0`
+/// until `apps/larp` `hooks.rs` `lod_scale` installed it).
+static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
+/// Corrections said so far, to the log's sixteen lines a run.
+static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -1188,6 +1202,7 @@ fn save_now() {
 /// The title's settings manager is hooked: its apply always, its update's
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
+    LIVE.store(live, Ordering::Relaxed);
     if let Some(s) = state().as_mut() {
         s.manager = Some(manager);
         s.live = live;
@@ -1196,6 +1211,91 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
     if live {
         let _ = count::TABLE.set(manager);
         larp_gpu::on_report(count::report);
+    }
+}
+
+/// Whether the title's update's condition is hooked: a change made while
+/// the title runs takes effect at once, and [`asking`] (with the LOD
+/// scale's hold in it) runs every frame.
+pub fn live() -> bool {
+    LIVE.load(Ordering::Relaxed)
+}
+
+/// Where the title keeps its world LOD scale, in the image
+/// (`larp_game::hooks::LodScale`).
+pub fn lod_scale_at(at: usize) {
+    LOD_SCALE_AT.store(at, Ordering::Relaxed);
+}
+
+/// The world LOD scale this run holds, `None` for the title's own.
+fn lod_want(want: Option<f64>) {
+    LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
+}
+
+/// What the `lod_scale` field of `block` asks the world LOD scale to be,
+/// when the layer put it there (the option itself, or `draw_scale` scaling
+/// the title's own value); `None` leaves the title's own value alone.
+///
+/// # Safety
+/// `block` must be a settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn lod_asked(block: *const u8, opts: &[Opt], draw_scaled: bool) -> Option<f64> {
+    let o = opts.iter().find(|o| o.def.key == "lod_scale")?;
+    if o.written().is_none() && !draw_scaled {
+        return None;
+    }
+    // SAFETY: the caller's block.
+    unsafe { get(block, o.def.target) }.filter(|v| *v > 0.0)
+}
+
+/// One look at the title's world LOD scale and its correction: the value
+/// found before the write, when it wrote. Nothing is touched while nothing
+/// is asked for, and an equal value is not written again.
+fn lod_hold(want: u32, at: usize) -> Option<u32> {
+    if want == 0 || at == 0 {
+        return None;
+    }
+    // SAFETY: the global the table names, in the image at `at` (the caller
+    // stored the table's RVA plus the base, before the title ran): a f32,
+    // read and written here as the u32 the title's own store makes it.
+    let was = unsafe { (at as *const u32).read_volatile() };
+    if was == want {
+        return None;
+    }
+    // SAFETY: as above; the same width and alignment the title stores it
+    // with.
+    unsafe { (at as *mut u32).write_volatile(want) };
+    Some(was)
+}
+
+/// Whether a correction may be said: sixteen lines a run, then silence.
+fn lod_say(said: &AtomicU8) -> bool {
+    let n = said.load(Ordering::Relaxed);
+    if n >= 16 {
+        return false;
+    }
+    said.store(n + 1, Ordering::Relaxed);
+    true
+}
+
+/// One hold of the title's world LOD scale: what the layer asked for is put
+/// back whenever the title has replaced it (its LOD start-up stores 1.0 at
+/// +0x1df504d, a subsystem init 0.0 at +0x5c7c855, and the per-frame
+/// consumer divides by it, so 0.0 is worse than 1.0).
+///
+/// Called at the entry of the settings manager update's condition, which
+/// the title asks every frame in the world, so the correction lands before
+/// the next frame; from a thread's loop when that condition is not watched.
+pub fn lod_scale_once() {
+    let want = LOD_WANT.load(Ordering::Relaxed);
+    let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
+        return;
+    };
+    if lod_say(&LOD_SAID) {
+        tracing::info!(
+            "settings: object detail distance put back to {} (the title's LOD start-up stored {})",
+            f32::from_bits(want),
+            f32::from_bits(was)
+        );
     }
 }
 
@@ -1593,6 +1693,9 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
+    // The world LOD scale's hold (larpcity/larp#1937): what this block asks.
+    // SAFETY: the caller's block.
+    lod_want(unsafe { lod_asked(block, &s.opts, draw_scale.is_some()) });
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
     let mut keep = Vec::new();
@@ -1813,6 +1916,19 @@ pub unsafe fn updating(manager: usize) {
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
+    // SAFETY: the caller's.
+    unsafe { hand_over(manager) };
+    // The world LOD scale's hold (larpcity/larp#1937, ordering from #4079):
+    // every frame, after the hand-over, so the frame that hands over a
+    // change of `lod_scale` already holds the new value.
+    lod_scale_once();
+}
+
+/// [`asking`]'s hand-over of a waiting change to the manager's set.
+///
+/// # Safety
+/// As [`asking`].
+unsafe fn hand_over(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
     if HDR_STEP.load(Ordering::Acquire) != STEP_DONE {
@@ -1847,6 +1963,11 @@ pub unsafe fn asking(manager: usize) {
     };
     // SAFETY: our copy, BLOCK_SIZE bytes.
     let (given, live_frame_rate) = unsafe { give_queued(s, block) };
+    if given.iter().any(|g| g.starts_with("lod_scale=") || g.starts_with("draw_scale=")) {
+        let draw_scaled = draw_scale_value(&s.opts).is_some();
+        // SAFETY: our copy, BLOCK_SIZE bytes.
+        lod_want(unsafe { lod_asked(block, &s.opts, draw_scaled) });
+    }
     QUEUED.store(false, Ordering::Release);
     drop(guard);
     if let Some(fps) = live_frame_rate {
@@ -2181,6 +2302,33 @@ mod tests {
             assert_eq!(opt.text(Some(i)), expected);
             assert_eq!(opt.def.choices[i].text, "off");
         }
+    }
+
+    /// The hold writes only when the title's value differs from what was
+    /// asked for: a correction says its line once, an equal value and a run
+    /// with nothing asked for are silent, and the log stops at sixteen.
+    #[test]
+    fn the_lod_hold_corrects_only_a_differing_value_and_says_it_sixteen_times() {
+        let mut cell = 1.0f32.to_bits();
+        let at = std::ptr::addr_of_mut!(cell) as usize;
+        // SAFETY: `cell` lives for the whole test.
+        let read = || unsafe { (at as *const u32).read_volatile() };
+        // The title's LOD start-up stored 1.0: the asked 2.0 goes back, once.
+        assert_eq!(lod_hold(2.0f32.to_bits(), at), Some(1.0f32.to_bits()));
+        assert_eq!(f32::from_bits(read()), 2.0);
+        // Already the asked value: nothing written, nothing said.
+        assert_eq!(lod_hold(2.0f32.to_bits(), at), None);
+        // Nothing asked for: the title's own value stays as it is.
+        assert_eq!(lod_hold(0, at), None);
+        assert_eq!(f32::from_bits(read()), 2.0);
+        // No global installed yet: nothing.
+        assert_eq!(lod_hold(2.0f32.to_bits(), 0), None);
+        let said = AtomicU8::new(0);
+        for i in 0..16 {
+            assert!(lod_say(&said), "line {i}");
+        }
+        assert_eq!(said.load(Ordering::Relaxed), 16);
+        assert!(!lod_say(&said), "sixteen lines a run");
     }
 
     #[test]
