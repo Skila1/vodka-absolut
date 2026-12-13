@@ -183,14 +183,56 @@ impl Default for Bindings {
     }
 }
 
-pub fn resolve_path(bindings: &Path, game_dir: &Path, base: &Path) -> PathBuf {
+const FILE: &str = "bindings.ini";
+
+/// The bindings file used when Settings names none: the game folder's, or the
+/// data folder's when only that one is there. Play makes the defaults in the
+/// data folder when it cannot write the game folder, so the Keybinds tab has to
+/// look there too or it edits a file the game never reads.
+pub fn default_path(game_dir: &Path, data_dir: &Path) -> PathBuf {
+    let in_game = game_dir.join(FILE);
+    if in_game.is_file() || data_dir.as_os_str().is_empty() {
+        return in_game;
+    }
+    let in_data = data_dir.join(FILE);
+    if in_data.is_file() { in_data } else { in_game }
+}
+
+pub fn resolve_path(bindings: &Path, game_dir: &Path, data_dir: &Path, base: &Path) -> PathBuf {
     if !bindings.as_os_str().is_empty() {
         return bindings.to_owned();
     }
     if !game_dir.as_os_str().is_empty() {
-        return game_dir.join("bindings.ini");
+        return default_path(game_dir, data_dir);
     }
-    base.join("bindings.ini")
+    base.join(FILE)
+}
+
+/// Runs `write` (a save or a reset) on the file [`resolve_path`] gives. When
+/// that is the default file and it cannot be made in the game folder (a
+/// read-only folder), `write` runs on the data folder's file instead, as Play
+/// falls back. An existing file that cannot be written still reports its error.
+pub fn write_resolved(
+    bindings: &Path,
+    game_dir: &Path,
+    data_dir: &Path,
+    base: &Path,
+    write: impl Fn(&Path) -> Result<BindingsPayload>,
+) -> Result<BindingsPayload> {
+    let target = resolve_path(bindings, game_dir, data_dir, base);
+    let error = match write(&target) {
+        Ok(payload) => return Ok(payload),
+        Err(error) => error,
+    };
+    let default_in_game = bindings.as_os_str().is_empty()
+        && !game_dir.as_os_str().is_empty()
+        && !data_dir.as_os_str().is_empty();
+    let fallback = data_dir.join(FILE);
+    if !default_in_game || target.is_file() || fallback == target {
+        return Err(error);
+    }
+    // The first error says why the game folder was refused.
+    write(&fallback).map_err(|_| error)
 }
 
 fn parse_flag(input: &str) -> Option<bool> {
@@ -1028,5 +1070,126 @@ mod tests {
         assert!(text.contains("\nAutoPadLayout = 0\n"), "{text}");
         assert!(!load(&path).unwrap().bindings.auto_pad_layout);
         assert!(parse("AutoPadLayout = maybe\nA = Space\n").is_err());
+    }
+
+    #[test]
+    fn the_default_file_is_the_game_folders_unless_only_the_data_folder_has_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (game, data, base) = (
+            dir.path().join("game"),
+            dir.path().join("data"),
+            dir.path().join("base"),
+        );
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        let none = Path::new("");
+        let (in_game, in_data) = (game.join("bindings.ini"), data.join("bindings.ini"));
+
+        // Neither is there yet: the game folder's, made on the first edit.
+        assert_eq!(resolve_path(none, &game, &data, &base), in_game);
+        // Play made the defaults in the data folder: that is the file to edit.
+        fs::write(&in_data, "A = Enter\n").unwrap();
+        assert_eq!(resolve_path(none, &game, &data, &base), in_data);
+        // The game folder's own file comes first, as it does for Play.
+        fs::write(&in_game, "A = Enter\n").unwrap();
+        assert_eq!(resolve_path(none, &game, &data, &base), in_game);
+
+        // A file chosen in Settings is used as it is, there or not.
+        let chosen = dir.path().join("custom.ini");
+        assert_eq!(resolve_path(&chosen, &game, &data, &base), chosen);
+        // Without a data folder, and without a game folder, as before.
+        fs::remove_file(&in_game).unwrap();
+        assert_eq!(resolve_path(none, &game, none, &base), in_game);
+        assert_eq!(
+            resolve_path(none, none, &data, &base),
+            base.join("bindings.ini")
+        );
+    }
+
+    #[test]
+    fn a_default_file_the_game_folder_refuses_is_written_to_the_data_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (game, data, base) = (
+            dir.path().join("game"),
+            dir.path().join("data"),
+            dir.path().join("base"),
+        );
+        fs::create_dir_all(&game).unwrap();
+        let none = Path::new("");
+        let (in_game, in_data) = (game.join("bindings.ini"), data.join("bindings.ini"));
+        // A folder of that name stands in for a read-only game folder on every
+        // platform: the file is not there and cannot be made.
+        fs::create_dir(&in_game).unwrap();
+
+        let edited = Bindings {
+            sensitivity: 0.2,
+            ..Bindings::default()
+        };
+        let saved =
+            write_resolved(none, &game, &data, &base, |path| save(path, edited.clone())).unwrap();
+        assert_eq!(saved.path, in_data);
+        assert!(saved.exists);
+        assert_eq!(load(&in_data).unwrap().bindings.sensitivity, 0.2);
+        // From then on it is the file loaded and reset too.
+        assert_eq!(resolve_path(none, &game, &data, &base), in_data);
+        let defaults = write_resolved(none, &game, &data, &base, reset).unwrap();
+        assert_eq!(defaults.path, in_data);
+        assert_eq!(
+            defaults.bindings.sensitivity,
+            Bindings::default().sensitivity
+        );
+
+        // Bindings that do not validate are refused once, with their own error.
+        fs::remove_file(&in_data).unwrap();
+        let invalid = Bindings {
+            sensitivity: -1.0,
+            ..Bindings::default()
+        };
+        let error = write_resolved(none, &game, &data, &base, |path| {
+            save(path, invalid.clone())
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("sensitivity"), "{error:#}");
+        assert!(!in_data.exists());
+    }
+
+    #[test]
+    fn only_a_missing_default_file_falls_back_to_the_data_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (game, data, base) = (
+            dir.path().join("game"),
+            dir.path().join("data"),
+            dir.path().join("base"),
+        );
+        fs::create_dir_all(&game).unwrap();
+        let none = Path::new("");
+        let (in_game, in_data) = (game.join("bindings.ini"), data.join("bindings.ini"));
+        let tried = std::cell::RefCell::new(Vec::new());
+        let refuse = |path: &Path| -> Result<BindingsPayload> {
+            tried.borrow_mut().push(path.to_owned());
+            bail!("refused {}", path.display())
+        };
+        let attempts = |bindings: &Path, game: &Path, data: &Path| {
+            tried.borrow_mut().clear();
+            let error = write_resolved(bindings, game, data, &base, refuse).unwrap_err();
+            // The error reported is the first file's.
+            assert!(format!("{error:#}").contains(&tried.borrow()[0].display().to_string()));
+            tried.borrow().clone()
+        };
+
+        // The default file is not there: the game folder, then the data folder.
+        assert_eq!(
+            attempts(none, &game, &data),
+            [in_game.clone(), in_data.clone()]
+        );
+        // It is there but cannot be written: its error is reported, as Play keeps reading it.
+        fs::write(&in_game, "A = Enter\n").unwrap();
+        assert_eq!(attempts(none, &game, &data), [in_game.clone()]);
+        // A file chosen in Settings, and a launcher without a data or game folder: no other file.
+        let chosen = dir.path().join("moved").join("bindings.ini");
+        assert_eq!(attempts(&chosen, &game, &data), [chosen.clone()]);
+        fs::remove_file(&in_game).unwrap();
+        assert_eq!(attempts(none, &game, none), [in_game.clone()]);
+        assert_eq!(attempts(none, none, &data), [base.join("bindings.ini")]);
     }
 }

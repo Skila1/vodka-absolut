@@ -444,21 +444,14 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     let bindings_file = if saved_bindings {
         Some(paths.bindings.clone())
     } else {
-        let candidate = paths.game_dir.join("bindings.ini");
-        if candidate.is_file() {
-            Some(candidate)
-        } else if crate::bindings::save(&candidate, crate::bindings::Bindings::default()).is_ok() {
-            Some(candidate)
-        } else {
-            let fallback = paths.data_dir.join("bindings.ini");
-            if fallback.is_file()
-                || crate::bindings::save(&fallback, crate::bindings::Bindings::default()).is_ok()
-            {
-                Some(fallback)
-            } else {
-                None
-            }
-        }
+        // The file the Keybinds tab edits when none is chosen, then the data
+        // folder's when that one cannot be made (a read-only game folder).
+        let candidate = crate::bindings::default_path(&paths.game_dir, &paths.data_dir);
+        let fallback = paths.data_dir.join("bindings.ini");
+        [candidate, fallback].into_iter().find(|file| {
+            file.is_file()
+                || crate::bindings::save(file, crate::bindings::Bindings::default()).is_ok()
+        })
     };
     if let Some(bindings) = bindings_file {
         child.env("LARP_MNK_BINDINGS", bindings);
@@ -2050,6 +2043,60 @@ mod tests {
         config.paths.bindings = game.join(GAME_EXE);
         let err = prepare_command(&config, root, Kind::Play).unwrap_err();
         assert!(format!("{err:#}").contains("Key bindings file"));
+    }
+
+    #[test]
+    fn play_and_the_keybinds_tab_use_the_same_default_bindings_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let game = root.join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let config = Config {
+            paths: config::Paths {
+                game_dir: game.clone(),
+                larp_exe: root.join("vodka.exe"),
+                data_dir: root.join("data"),
+                cache_dir: root.join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let play = || {
+            let child = prepare_command(&config, root, Kind::Play).unwrap();
+            child
+                .get_envs()
+                .find(|(k, _)| *k == "LARP_MNK_BINDINGS")
+                .and_then(|(_, v)| v.map(PathBuf::from))
+                .unwrap()
+        };
+        let tab = || {
+            let paths = &config.paths;
+            crate::bindings::resolve_path(&paths.bindings, &paths.game_dir, &paths.data_dir, root)
+        };
+        let in_game = game.join("bindings.ini");
+        let in_data = config.paths.data_dir.join("bindings.ini");
+
+        // A game folder that takes no bindings.ini (a folder of that name stands in
+        // for a read-only one): Play makes the defaults in the data folder, and the
+        // Keybinds tab edits them there.
+        fs::create_dir(&in_game).unwrap();
+        assert_eq!(play(), in_data);
+        assert_eq!(tab(), in_data);
+
+        // The file in use stays in use once the game folder can be written again.
+        fs::remove_dir(&in_game).unwrap();
+        fs::write(&in_data, b"edited bindings").unwrap();
+        assert_eq!(play(), in_data);
+        assert_eq!(tab(), in_data);
+        assert!(!in_game.exists());
+        assert_eq!(fs::read(&in_data).unwrap(), b"edited bindings");
+
+        // A file in the game folder comes first for both.
+        fs::write(&in_game, b"custom bindings").unwrap();
+        assert_eq!(play(), in_game);
+        assert_eq!(tab(), in_game);
     }
 
     #[test]

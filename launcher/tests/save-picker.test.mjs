@@ -25,9 +25,11 @@ function fixture() {
     savesExtra: null, saveSourcesRequest: 0, saveSourcesNotice: undefined, notice: undefined,
     updateInstalling: false, updateRevision: 0, cacheEdit: undefined, pathStates: { cacheDir: { state: 'ok' } },
     settingsRequest: 0, pathFields: [], icons: {},
+    bindingsRevision: 0, bindingsState: { keys: {} }, bindingsLoading: false, capturingBind: null, bindingsReloads: 0,
     settingValue: () => '', t: key => 'translated ' + key, tx: key => key, esc: String, backendText: String,
     el() {}, renderNotice() {}, updateSetupBadge() {}, flushPendingWrites() {}, saveConfig() {},
     refreshSettings() {}, refreshReady() {}, renderPane() { state.html = state.renderSaves() },
+    refreshBindings() { state.bindingsReloads++ },
     open: async () => state.pick,
     invoke(command, args) {
       const request = Promise.withResolvers()
@@ -124,6 +126,9 @@ test('import success and late errors belong only to the original source and dest
   const change = s.changePath('dataDir', 'B')
   s.requests.at(-1).resolve()
   await change
+  // With no bindings file chosen it follows the data folder: the Keybinds tab drops its state and reloads.
+  assert.equal(s.bindingsState, undefined)
+  assert.equal(s.bindingsReloads, 1)
   s.requests.at(-1).resolve([automatic])
   await tick()
   assert.doesNotMatch(s.html, /imported into A/)
