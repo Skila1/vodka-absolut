@@ -677,16 +677,40 @@ fn change(s: &mut State, o: usize, to: Pick) {
 }
 
 fn wrap(text: &str, width: usize) -> Vec<String> {
-    let mut lines = vec![String::new()];
+    let text = overlay::rendered(text);
+    let mut tokens: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
+        if overlay::text_cells(word) <= width {
+            tokens.push(word.to_owned());
+            continue;
+        }
+        // 一个没有空格的词（中文整段）按显示宽度硬切。
+        let mut piece = String::new();
+        let mut used = 0;
+        for ch in word.chars() {
+            let w = overlay::cell_of(ch);
+            if used + w > width && !piece.is_empty() {
+                tokens.push(std::mem::take(&mut piece));
+                used = 0;
+            }
+            piece.push(ch);
+            used += w;
+        }
+        if !piece.is_empty() {
+            tokens.push(piece);
+        }
+    }
+    let mut lines = vec![String::new()];
+    for word in tokens {
         let line = lines.last_mut().expect("one line at least");
-        if !line.is_empty() && line.len() + 1 + word.len() > width {
-            lines.push(word.to_owned());
+        let cells = overlay::text_cells(line);
+        if !line.is_empty() && cells + 1 + overlay::text_cells(&word) > width {
+            lines.push(word);
         } else {
             if !line.is_empty() {
                 line.push(' ');
             }
-            line.push_str(word);
+            line.push_str(&word);
         }
     }
     lines
@@ -722,7 +746,7 @@ fn title_bar(page: usize) -> Row {
         } else {
             format!(" {name} ")
         };
-        let width = text.len() as u16 + 1;
+        let width = overlay::text_cells(overlay::translated(&text).unwrap_or(&text)) as u16 + 1;
         title.push(span(column, text, tone));
         column += width;
     }

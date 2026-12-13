@@ -17,6 +17,29 @@
 
 mod font;
 pub mod perf;
+mod zh;
+
+/// How many cells of a panel's grid `text` takes (a Chinese character takes
+/// two, a Latin one one).
+pub fn text_cells(text: &str) -> usize {
+    text.chars().map(|c| font::cells(c) as usize).sum()
+}
+
+/// How many cells of the grid one character takes.
+pub fn cell_of(c: char) -> usize {
+    font::cells(c) as usize
+}
+
+/// The Chinese of an English string the overlay draws, where there is one.
+pub fn translated(text: &str) -> Option<&'static str> {
+    zh::tr(text)
+}
+
+/// The Chinese of `text` as drawn: the table first, then the shapes the
+/// settings system builds (默认(值)、游戏(值)、当前：值、下次启动(原因)).
+pub fn rendered(text: &str) -> std::borrow::Cow<'_, str> {
+    zh::render(text)
+}
 
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -567,7 +590,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     let mut y = top(panel, &look);
     // Text, drawn once the bands are down: column, top before scaling, the
     // glyphs' size (1, or 2 for a head row's first span), text, colour.
-    let mut texts: Vec<(u32, u32, u32, &str, [u8; 3])> = Vec::new();
+    let mut texts: Vec<(u32, u32, u32, std::borrow::Cow<'_, str>, [u8; 3])> = Vec::new();
     for row in &panel.rows {
         let rh = row_height(&row.band, &look);
         let (y0, y1) = (px(y), px(y + rh));
@@ -643,7 +666,8 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 (true, _) => (1, first + 14),
                 (false, _) => (1, first),
             };
-            texts.push((u32::from(span.column), at, big, span.text.as_str(), tone(span.tone)));
+            let text = zh::render(span.text.as_str());
+            texts.push((u32::from(span.column), at, big, text, tone(span.tone)));
         }
         y += rh;
     }
@@ -652,12 +676,49 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         fill(one, one, width.saturating_sub(one), (one + stripe).min(height), p.accent);
     }
     for (column, top, big, text, colour) in texts {
-        for (i, c) in text.chars().enumerate() {
-            let column = column + i as u32 * big;
-            if column + big > u32::from(panel.columns) {
+        let mut column = column;
+        for c in text.chars() {
+            // A Chinese character takes two cells and is drawn by GDI at the
+            // size it lands on the picture; a Latin one takes one and is our
+            // own hand-drawn glyph.
+            let cells = font::cells(c) * big;
+            if column + cells > u32::from(panel.columns) {
                 break;
             }
             if c == ' ' {
+                column += cells;
+                continue;
+            }
+            if font::cells(c) == 2 {
+                let glyph_w = (cells * CELL_W).saturating_sub(2 * big);
+                let glyph_h = GLYPH_H * big;
+                let mw = ((glyph_w as f32 * look.scale).round() as u32).max(1);
+                let mh = ((glyph_h as f32 * look.scale).round() as u32).max(1);
+                if let Some(mask) = font::mask(c, mw, mh) {
+                    let left = px(look.margin + column * CELL_W + big);
+                    let up = px(top);
+                    for gy in 0..mh {
+                        let y = up + gy;
+                        if y >= height {
+                            break;
+                        }
+                        for gx in 0..mw {
+                            let x = left + gx;
+                            if x >= width {
+                                break;
+                            }
+                            let cover = f32::from(mask[(gy * mw + gx) as usize]) / 255.0;
+                            if cover > 0.0 {
+                                let at = (y * width + x) as usize;
+                                let under = pixels[at];
+                                pixels[at] = std::array::from_fn(|n| {
+                                    (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
+                                });
+                            }
+                        }
+                    }
+                }
+                column += cells;
                 continue;
             }
             let glyph = font::glyph(c);
@@ -692,6 +753,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                     }
                 }
             }
+            column += cells;
         }
     }
     Picture {
