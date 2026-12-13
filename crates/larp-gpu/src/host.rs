@@ -17404,13 +17404,26 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
+        // `LARP_WINDOW_POS=x,y`: where the window opens, in virtual-screen
+        // pixels, so it is made on the monitor it will be shown on. Without
+        // it Windows picks the place, on the primary monitor. A swap chain
+        // larger than that monitor counts as oversized there and loses
+        // ALLOW_TEARING (and with it variable refresh) for the whole run,
+        // even when the window then goes borderless on a larger monitor.
+        let (x, y) = std::env::var("LARP_WINDOW_POS")
+            .ok()
+            .and_then(|v| {
+                let (x, y) = v.split_once(',')?;
+                Some((x.trim().parse::<i32>().ok()?, y.trim().parse::<i32>().ok()?))
+            })
+            .unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT));
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
             w!("larp"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            x,
+            y,
             rect.right - rect.left,
             rect.bottom - rect.top,
             None,
