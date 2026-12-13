@@ -498,8 +498,19 @@ impl Module {
     /// Whether `v` may hold a non-finite float (`±Inf` or `NaN`) from a direct
     /// non-finite-producing op (`fdiv`/`v_rcp_f32`, `log2`, `rsqrt`, `exp2`, or
     /// a non-finite constant), traced up to `depth` hops through selects, phis,
-    /// bitcasts, negations, and `fabs`.
+    /// bitcasts, negations, `fabs`, and f32 sign-bit `and`/`xor` bit-hacks.
     pub(crate) fn may_be_non_finite(&self, v: V, depth: u32) -> bool {
+        // Cap total node visits so deep phi/select DAGs stay O(1) even at depth 5.
+        let mut budget = 32u32;
+        self.may_be_non_finite_bounded(v, depth, &mut budget)
+    }
+
+    fn may_be_non_finite_bounded(&self, v: V, depth: u32, budget: &mut u32) -> bool {
+        if *budget == 0 {
+            // Fail-safe: keep the legacy mul guard when the node budget is exhausted.
+            return true;
+        }
+        *budget -= 1;
         match v {
             V::Const(_) => self.f32_value(v).is_some_and(|x| !x.is_finite()),
             V::Inst(idx) => {
@@ -515,9 +526,9 @@ impl Module {
                                 // 21 = Exp, 23 = Log, 25 = Rsqrt
                                 Some(21 | 23 | 25) => true,
                                 // 6 = FAbs
-                                Some(6) if depth > 0 => {
-                                    args.get(1).is_some_and(|&a| self.may_be_non_finite(a, depth - 1))
-                                }
+                                Some(6) if depth > 0 => args
+                                    .get(1)
+                                    .is_some_and(|&a| self.may_be_non_finite_bounded(a, depth - 1, budget)),
                                 _ => false,
                             }
                         } else {
@@ -529,23 +540,64 @@ impl Module {
                             && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
                             && self.f32_value(*a) == Some(0.0) =>
                     {
-                        self.may_be_non_finite(*b, depth - 1)
+                        self.may_be_non_finite_bounded(*b, depth - 1, budget)
+                    }
+                    // Sign-bit clearing (`v_and_b32 0x7fffffff, x` in `safe_rcp_inf` / abs)
+                    // and sign-bit flipping (`v_xor_b32 0x80000000, x`) preserve non-finiteness.
+                    // Note: `i32` constants are stored sign-extended in `Const::Int(i64)`, so
+                    // compare as `u32` (not raw `i64`).
+                    Op::Bin(Bin::And, a, b)
+                        if depth > 0 && matches!(self.types[inst.ty.0 as usize], TypeDef::Int(32)) =>
+                    {
+                        if self.int_value(*a).is_some_and(|x| x as u32 == 0x7fff_ffff) {
+                            self.may_be_non_finite_bounded(*b, depth - 1, budget)
+                        } else if self.int_value(*b).is_some_and(|x| x as u32 == 0x7fff_ffff) {
+                            self.may_be_non_finite_bounded(*a, depth - 1, budget)
+                        } else {
+                            false
+                        }
+                    }
+                    Op::Bin(Bin::Xor, a, b)
+                        if depth > 0 && matches!(self.types[inst.ty.0 as usize], TypeDef::Int(32)) =>
+                    {
+                        if self.int_value(*a).is_some_and(|x| x as u32 == 0x8000_0000) {
+                            self.may_be_non_finite_bounded(*b, depth - 1, budget)
+                        } else if self.int_value(*b).is_some_and(|x| x as u32 == 0x8000_0000) {
+                            self.may_be_non_finite_bounded(*a, depth - 1, budget)
+                        } else {
+                            false
+                        }
                     }
                     Op::Select(_, t, f) if depth > 0 => {
-                        self.may_be_non_finite(*t, depth - 1)
-                            || self.may_be_non_finite(*f, depth - 1)
+                        self.may_be_non_finite_bounded(*t, depth - 1, budget)
+                            || self.may_be_non_finite_bounded(*f, depth - 1, budget)
                     }
-                    Op::Phi(arms) if depth > 0 => {
-                        arms.iter().any(|&(a, _)| self.may_be_non_finite(a, depth - 1))
-                    }
+                    Op::Phi(arms) if depth > 0 => arms
+                        .iter()
+                        .any(|&(a, _)| self.may_be_non_finite_bounded(a, depth - 1, budget)),
                     Op::Cast(Cast::Bitcast, x) if depth > 0 => {
-                        self.may_be_non_finite(*x, depth - 1)
+                        self.may_be_non_finite_bounded(*x, depth - 1, budget)
                     }
                     _ => false,
                 }
             }
             _ => false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn legacy_mul_zero_guards(&self) -> usize {
+        self.insts
+            .iter()
+            .filter(|inst| {
+                matches!(
+                    inst.op,
+                    Op::Select(_, t, V::Inst(mul_idx))
+                        if self.f32_value(t) == Some(0.0)
+                            && matches!(self.insts[mul_idx as usize].op, Op::Bin(Bin::Mul, _, _))
+                )
+            })
+            .count()
     }
 
     /// Instructions whose f32 binary ops must stay strictly IEEE-exact (no
@@ -1766,5 +1818,24 @@ mod tests {
         m.single_latches();
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
+    }
+
+    #[test]
+    fn may_be_non_finite_fails_safe_on_node_budget_exhaustion() {
+        let mut m = Module::default();
+        let bb = m.new_block();
+        let cond = m.bool(true);
+        let finite = m.f32(1.0f32.to_bits());
+
+        // Depth-4 select DAG visits 31 nodes (<= 32 budget) and proves finiteness.
+        let mut v4 = finite;
+        for _ in 0..4 {
+            v4 = m.select(bb, cond, v4, v4);
+        }
+        assert!(!m.may_be_non_finite(v4, 4));
+
+        // Depth-5 select DAG visits > 32 nodes, exhausting the budget and failing safe to true.
+        let v5 = m.select(bb, cond, v4, v4);
+        assert!(m.may_be_non_finite(v5, 5));
     }
 }
