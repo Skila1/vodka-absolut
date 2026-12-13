@@ -1749,6 +1749,7 @@ struct AnalogTriggers {
     pressure: [Option<f32>; 2],
     last: Option<Instant>,
     held_over: [bool; 2],
+    paired_hold: bool,
 }
 
 impl AnalogTriggers {
@@ -1757,6 +1758,7 @@ impl AnalogTriggers {
             self.mode = mode;
             self.pressure = [None; 2];
             self.level = [0.0; 2];
+            self.paired_hold = false;
             self.last = None;
         }
         if mode != TriggerMode::Scripted {
@@ -1772,6 +1774,15 @@ impl AnalogTriggers {
             self.held_over = held;
         }
         let dt = self.last.replace(now).map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.1));
+        // A two-button hold must reach both thresholds on the same poll.
+        // Release each side immediately, even when the clicks are staggered.
+        // Explicit pressure keys always take precedence over this shortcut.
+        if self.paired_hold {
+            self.level = [0.0; 2];
+        }
+        self.paired_hold = mode == TriggerMode::Scripted
+            && trim == [None; 2]
+            && (held == [true; 2] || (self.paired_hold && held != [false; 2]));
         for i in 0..2 {
             // As in larpcity/larp #1579, a complete sweep takes 800 ms.
             // Always start at half, even if a trim key is already down.
@@ -1782,6 +1793,8 @@ impl AnalogTriggers {
             if self.pressure[i].is_some() {
                 // Never build up a hidden mouse squeeze behind a hold.
                 self.level[i] = 0.0;
+            } else if self.paired_hold {
+                self.level[i] = if held[i] { 1.0 } else { 0.0 };
             } else if mode == TriggerMode::Scripted {
                 let rate = if held[i] { 0.8 } else { -0.6 };
                 self.level[i] = (self.level[i] + rate * dt).clamp(0.0, 1.0);
@@ -2983,15 +2996,33 @@ mod tests {
             analog.step(at + Duration::from_millis(ms), TriggerMode::Scripted, held, [None; 2]);
             analog.level
         };
-        assert_eq!(step(0, [true, true]), [0.0; 2]);
-        let [lt, rt] = step(100, [true, true]);
-        assert!((lt - 0.08).abs() < 1e-6 && lt == rt);
+        assert_eq!(step(0, [false, true]), [0.0; 2]);
+        let [lt, rt] = step(100, [false, true]);
+        assert!(lt == 0.0 && (rt - 0.08).abs() < 1e-6);
         let [lt, rt] = step(1100, [true, false]);
-        assert!((lt - 0.16).abs() < 1e-6 && (rt - 0.02).abs() < 1e-6);
+        assert!((lt - 0.08).abs() < 1e-6 && (rt - 0.02).abs() < 1e-6);
         for n in 12..25 {
             step(n * 100, [true, false]);
         }
         assert_eq!(step(2500, [true, false]), [1.0, 0.0]);
+    }
+
+    #[test]
+    fn paired_mouse_hold_engages_and_releases_without_ramping() {
+        let mut mouse = Mouse::default();
+        let b = stock_bindings();
+        let at = Instant::now();
+        let mut press = |ms, keys: &[u8]| {
+            trigger_sample(&mut mouse, &b, at + Duration::from_millis(ms), true, keys)
+        };
+        assert_eq!(press(0, &[1, 2]), [1.0; 2]);
+        assert_eq!(press(5000, &[1, 2]), [1.0; 2]);
+        assert_eq!(press(5001, &[2]), [1.0, 0.0]);
+        assert_eq!(press(5002, &[]), [0.0; 2]);
+        assert!(press(5010, &[1])[1] < 0.1);
+        assert_eq!(press(5012, &[1, 2]), [1.0; 2]);
+        assert_eq!(press(5013, &[1]), [0.0, 1.0]);
+        assert_eq!(press(5014, &[]), [0.0; 2]);
     }
 
     fn trigger_sample(
