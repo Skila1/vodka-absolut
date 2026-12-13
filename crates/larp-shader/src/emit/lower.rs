@@ -2883,6 +2883,51 @@ pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static RAY_QUERY_STUB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host cannot run inline ray queries (ray-tracing tier
+/// below 1.1, e.g. GTX 16 cards): the query sites of [`super::sites`] then give a fixed
+/// answer instead of tracing, so their programs make pipelines and run with defined
+/// results instead of being refused and dropped. Every site misses except those of the
+/// programs `LARP_RT_STUB_HIT` lists ([`ray_query_stub_hits`]).
+pub fn set_ray_query_stub(on: bool) {
+    RAY_QUERY_STUB.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_ray_query_stub`] turned the query stubs on.
+pub fn ray_query_stub() -> bool {
+    RAY_QUERY_STUB.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `LARP_RT_STUB_HIT`: the programs (hashes as logs name them, comma separated, or `all`)
+/// whose stubbed query sites report a hit at t min instead of a miss. Sorted and deduplicated;
+/// `[u64::MAX]` stands for `all`.
+pub fn ray_query_stub_hit_list() -> &'static [u64] {
+    static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        let raw = std::env::var("LARP_RT_STUB_HIT").unwrap_or_default();
+        let mut out = Vec::new();
+        for part in raw.split([',', ';', ' ']).map(str::trim).filter(|p| !p.is_empty()) {
+            if part.eq_ignore_ascii_case("all") {
+                return vec![u64::MAX];
+            }
+            let hex = part.trim_start_matches("0x").replace('_', "");
+            if let Ok(h) = u64::from_str_radix(&hex, 16) {
+                out.push(h);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    })
+}
+
+/// Whether the stubbed query sites of the program `hash` report a hit.
+pub fn ray_query_stub_hits(hash: u64) -> bool {
+    let list = ray_query_stub_hit_list();
+    list.first() == Some(&u64::MAX) || list.binary_search(&hash).is_ok()
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: whether user-data rows add the host's zero

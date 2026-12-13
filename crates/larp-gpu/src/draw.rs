@@ -4205,7 +4205,10 @@ impl State {
             // A program that reads title memory by address and traces no host structure walks
             // the console's structures, which nothing builds: the dispatch is dropped
             // (`LARP_DROP_UNBUILT_RT=0` runs it).
-            if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
+            // (A listed program translated with the query stubs traces nothing: not a walk.)
+            let stubbed = larp_shader::emit::ray_query_stub()
+                && u64::from_str_radix(&stage.shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed);
+            if plan.memory && !plan.structures && !stubbed && !crate::rt::walks_unbuilt(&stage.shader.hash) {
                 return false;
             }
             STORES.set(t.stores);

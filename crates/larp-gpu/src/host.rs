@@ -1883,6 +1883,49 @@ fn host_for(usage: HostUse) -> Option<&'static Host> {
     .as_ref()
 }
 
+/// Turns the translator's ray-query stubs on (`larp_shader::emit::set_ray_query_stub`) when
+/// `device` cannot run inline ray queries (ray-tracing tier below 1.1: GTX 16 cards, DXR in
+/// the driver's software path). Without them every program of the sites table would make a
+/// pipeline the driver refuses, and its dispatches would be dropped, leaving its outputs
+/// stale (see-through walls, light floods, colour speckles). `LARP_RT_STUB=off` keeps the
+/// old behaviour; `LARP_RT_STUB=on` forces the stubs on any device (for comparison).
+fn set_ray_query_stub_for(device: &ID3D12Device) {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+    // SAFETY: a plain query into a struct of its size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS5,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
+    let below = tier < D3D12_RAYTRACING_TIER_1_1.0;
+    let asked = std::env::var("LARP_RT_STUB").unwrap_or_default().trim().to_ascii_lowercase();
+    let on = match asked.as_str() {
+        "off" | "0" | "false" => false,
+        "on" | "1" | "true" => true,
+        _ => below,
+    };
+    larp_shader::emit::set_ray_query_stub(on);
+    if on {
+        let hits = larp_shader::emit::ray_query_stub_hit_list();
+        let hits = if hits.first() == Some(&u64::MAX) {
+            "all".to_owned()
+        } else if hits.is_empty() {
+            "none".to_owned()
+        } else {
+            hits.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",")
+        };
+        tracing::info!(
+            tier = format_args!("{}.{}", tier / 10, tier % 10),
+            hits = %hits,
+            "host ray tracing: inline ray queries stubbed (LARP_RT_STUB): the traced programs run, \
+             every query misses except in the programs LARP_RT_STUB_HIT lists"
+        );
+    }
+}
+
 // Reject WARP even when a driver reports it without the software flag.
 fn hardware_adapter(desc: &DXGI_ADAPTER_DESC1) -> bool {
     desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
@@ -2151,6 +2194,7 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
         larp_shader::emit::set_host_nvidia(nvidia);
         larp_shader::emit::set_host_amd(amd);
         larp_shader::emit::set_host_rdna2(rdna2);
+        set_ray_query_stub_for(&device);
         if amd {
             crate::pipeline::set_glass_safe_device(desc.DeviceId);
         }

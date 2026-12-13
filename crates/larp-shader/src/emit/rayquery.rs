@@ -48,7 +48,9 @@ struct Traced {
 
 /// A site's structure and ray ([`Lower::site_ray`]).
 struct Ray {
-    handle: V,
+    /// The host structure's handle; `None` with the query stubs on ([`super::ray_query_stub`]):
+    /// nothing is traced, so no structure is bound.
+    handle: Option<V>,
     tmax: V,
     origin: [V; 3],
     direction: [V; 3],
@@ -128,6 +130,13 @@ impl<'a> Lower<'a> {
     /// of its own (`self.cur`).
     fn ray_query(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site, guard: Option<V>) -> Result<Traced, Why> {
         let Ray { handle, tmax, origin, direction, tmin, ray: _ } = self.site_ray(inst, s, site)?;
+        let Some(handle) = handle else {
+            // Query stubs: a valid ray hits at t min where the program is listed to hit,
+            // else misses; lanes outside the guard keep their registers (`write_placed`).
+            let valid = self.ray_valid(tmin, tmax, origin, direction);
+            let hit = if self.stub_hits(s) { valid } else { self.s.m.bool(false) };
+            return Ok(Traced { hit, t: site.needs_t().then_some(tmin) });
+        };
         let (i1, i32t, f32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.f32, self.s.t.void);
         let fls = self.s.m.bool(false);
         let no_t = self.s.m.f32(0);
@@ -177,10 +186,15 @@ impl<'a> Lower<'a> {
             return Err("more structure views in a program than structure slots");
         }
         // The structure the site's view names: the host's, bound at `t<SLOT_RTAS + k>`; the
-        // user-data dword tells the host which view that is.
-        let (slot, dword) = self.rtas_view(site.view)?;
-        self.host_word(RootType::Other(USER_RTAS + k), slot, dword);
-        let handle = self.s.rtas_handle(SLOT_RTAS + k as u8);
+        // user-data dword tells the host which view that is. With the query stubs on nothing
+        // is traced: no structure is bound (the program needs no ray-tracing tier).
+        let handle = if super::ray_query_stub() {
+            None
+        } else {
+            let (slot, dword) = self.rtas_view(site.view)?;
+            self.host_word(RootType::Other(USER_RTAS + k), slot, dword);
+            Some(self.s.rtas_handle(SLOT_RTAS + k as u8))
+        };
         let mut bits = Vec::with_capacity(8);
         for &r in &site.ray {
             let v = inst.read(Reg::V(r)).ok_or("an unread ray register")?;
@@ -268,6 +282,19 @@ impl<'a> Lower<'a> {
         let Ray { handle, tmax, origin, direction, tmin, ray } = self.site_ray(inst, s, site)?;
         let (i32t, void) = (self.s.t.i32, self.s.t.void);
         let c = self.cur;
+        let Some(handle) = handle else {
+            // Query stubs: no query; the lanes that would trace are kept for X'. The query
+            // value is a placeholder no stubbed step reads.
+            let valid = self.ray_valid(tmin, tmax, origin, direction);
+            let c = self.cur;
+            let traced = match guard {
+                Some(g) => self.s.m.bin(c, Bin::And, g, valid),
+                None => valid,
+            };
+            let rq = self.s.m.i32(0);
+            self.ray_queries.insert(s.site, OpenQuery { rq, traced, ray });
+            return Ok(());
+        };
         let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let valid = self.ray_valid(tmin, tmax, origin, direction);
@@ -304,6 +331,12 @@ impl<'a> Lower<'a> {
     /// that traced), else 0, in every lane; diagnostics builds count the candidates.
     fn ray_proceed(&mut self, inst: &Inst, s: Synthetic) -> Result<(), Why> {
         let (rq, traced, _) = self.open_query(s)?;
+        if super::ray_query_stub() {
+            // Query stubs: never a candidate, the body is not entered.
+            let zero = self.s.m.i32(0);
+            self.write_placed(inst, s.proceed(), zero, None);
+            return Ok(());
+        }
         let (i1, i32t) = (self.s.t.i1, self.s.t.i32);
         let c = self.cur;
         let (step, join) = (self.s.m.new_block(), self.s.m.new_block());
@@ -371,6 +404,18 @@ impl<'a> Lower<'a> {
         let (rq, _, _) = self.open_query(s)?;
         let (i1, f32t) = (self.s.t.i1, self.s.t.f32);
         let guard = self.guard(b, i)?;
+        if super::ray_query_stub() {
+            // Query stubs: unreachable (no candidate, [`Self::ray_proceed`]); zeros keep the
+            // registers defined.
+            let zero = self.s.m.i32(0);
+            for &(reg, _) in body.candidates {
+                self.write_placed(inst, Reg::V(reg), zero, guard);
+            }
+            for reg in s.candidate_fields() {
+                self.write_placed(inst, reg, zero, guard);
+            }
+            return Ok(());
+        }
         let gate = self.begin_guarded(guard);
         let c = self.cur;
         let zero = self.s.m.i32(0);
@@ -414,6 +459,10 @@ impl<'a> Lower<'a> {
     fn ray_commit(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let body = site.body.as_ref().ok_or("a commit at a site without a body")?;
         let (rq, _, _) = self.open_query(s)?;
+        if super::ray_query_stub() {
+            // Query stubs: nothing to commit to.
+            return Ok(());
+        }
         let void = self.s.t.void;
         let guard = self.guard(b, i)?;
         let d = inst.read(Reg::V(body.decision)).ok_or("an unread decision register")?;
@@ -452,6 +501,9 @@ impl<'a> Lower<'a> {
             Some(g) => self.s.m.bin(c, Bin::And, g, traced),
             None => traced,
         };
+        if super::ray_query_stub() {
+            return self.ray_committed_stub(inst, s, site, guard, run, ray);
+        }
         let gate = self.begin_guarded(Some(run));
         let d = self.cur;
         let status = self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
@@ -519,6 +571,66 @@ impl<'a> Lower<'a> {
                     ray.iter().copied().chain([t, index, id, geometry, primitive, front, none, none]).collect();
                 self.body_sample(s, hit, &record);
             }
+        }
+        for (reg, v) in regs.into_iter().zip(vals) {
+            self.write_placed(inst, reg, v, guard);
+        }
+        Ok(())
+    }
+
+    /// Whether the stubbed sites of the program site `s` belongs to report a hit
+    /// (`LARP_RT_STUB_HIT`, [`super::ray_query_stub_hits`]).
+    fn stub_hits(&self, s: Synthetic) -> bool {
+        sites::counter_site(s.site as usize).is_some_and(|(hash, ..)| super::ray_query_stub_hits(hash))
+    }
+
+    /// X' with the query stubs on: where the lanes that traced (`run`) hit, a front-face
+    /// triangle hit at t min with barycentrics and fields 0; else the miss X' gives.
+    fn ray_committed_stub(
+        &mut self,
+        inst: &Inst,
+        s: Synthetic,
+        site: &sites::Site,
+        guard: Option<V>,
+        run: V,
+        ray: [V; 8],
+    ) -> Result<(), Why> {
+        let j = self.cur;
+        let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
+        let hit = if self.stub_hits(s) { run } else { self.s.m.bool(false) };
+        // (the ray's dwords: origin, direction, t min, t max)
+        let t = ray[6];
+        let tru = self.s.m.bool(true);
+        let kind = self.hit_kind(j, tru);
+        let (mut regs, mut vals) = (Vec::new(), Vec::new());
+        for &(reg, meaning) in site.outputs {
+            let at_e = |l: &mut Self| -> Result<V, Why> {
+                let v = inst.read(Reg::V(reg)).ok_or("an unread output register")?;
+                l.i32_of(v)
+            };
+            let v = match meaning {
+                Meaning::Hit | Meaning::Instance => self.s.m.select(j, hit, one, zero),
+                Meaning::Zero => zero,
+                Meaning::CommittedTOrEntry => {
+                    let e = at_e(self)?;
+                    self.s.m.select(j, hit, t, e)
+                }
+                Meaning::HitKind => {
+                    let e = at_e(self)?;
+                    self.s.m.select(j, hit, kind, e)
+                }
+                Meaning::BaryI | Meaning::BaryJ => {
+                    let e = at_e(self)?;
+                    self.s.m.select(j, hit, zero, e)
+                }
+                Meaning::T => return Err("an output the committed hit cannot give"),
+            };
+            regs.push(Reg::V(reg));
+            vals.push(v);
+        }
+        for reg in s.committed_fields() {
+            regs.push(reg);
+            vals.push(zero);
         }
         for (reg, v) in regs.into_iter().zip(vals) {
             self.write_placed(inst, reg, v, guard);
