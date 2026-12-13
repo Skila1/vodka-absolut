@@ -70,6 +70,11 @@ export interface LaunchOptions {
   dsLightbar: string
   dsHaptics: boolean
   xboxTriggers: string
+  dsGyro: boolean
+  dsGyroX: number | null
+  dsGyroY: number | null
+  dsGyroInvertY: boolean
+  dsGyroSmoothing: string
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string

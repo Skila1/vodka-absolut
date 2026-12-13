@@ -137,6 +137,14 @@ Set `LARP_NATIVE_MENU=1` to get VODKA's settings as a **VODKA** tab of the game'
 - **When you leave the menu** after changes made only on the VODKA tab or in `F10`, the game did not ask whether to save settings in the live checks, and its own values stayed as they were. If it asks (after a change in its own tabs that it keeps for the close), VODKA keeps its own changes with either answer in the tests here; that case has not been seen in the game yet.
 - **Not shown:** options fixed by a `LARP_*` variable in this run (the log names them), the Resolution (launch only), Frame Warp (ini only) and the `F10` Controls page. Use `F10` or the launcher for those.
 
+### DualSense gyro aiming
+
+In **Settings → Controls → DualSense Controller**, enable **Gyroscope Aiming (Hold L2)** and launch the game. The option is off by default. Hold the controller’s physical L2 trigger and rotate the controller to adjust the camera. Release L2 to stop and reposition your hands. You can still use the right stick. L2 keeps its usual action, so gyro also works while braking.
+
+Start with a DualSense or DualSense Edge over USB. Bluetooth requires full sensor reports. Use the native PlayStation reader. If gyro does not respond, check that a remapper is not hiding the pad and leave `LARP_DS_SDL` and `LARP_DUALSENSE` unset. A keyboard or mouse binding for aim cannot activate gyro.
+
+On builds with native camera support, 100% sensitivity on both axes maps one degree of controller rotation to one degree of camera rotation before zoom scaling and low-speed noise filtering. Try 200% for shorter wrist movements. Each axis accepts 1–300%. **Invert Gyro Vertical Axis** affects only gyro. **Gyro Smoothing** defaults to Low. Try Off for the fastest response, or Medium or High to reduce jitter. Changes apply on the next launch. If native camera support is unavailable, gyro adds to the right stick and the game’s stick deadzone applies.
+
 ### Native PC Keyboard & Mouse Controls
 
 VODKA ships with native 1:1 raw mouse aiming, context-aware per-seat driving/boat/aircraft controls, surgical native RAGE actions (`H` headlights, `G` quick throw/detonate, `X` swap camera shoulder, `Ctrl` underwater dive, `RMB` drive-by aim without braking, scroll-wheel weapon switching, 0 ms minigame right-stick detection), PC keyboard key-cap / PlayStation button prompts, and a live in-game **`F10 → Controls`** editor (ported from `CNF-Mouse-Keyboard`, `Night6767/NativeKeyboardandMouse`, `Darner`, and `larpcity/larp`, GPL-3.0-or-later).

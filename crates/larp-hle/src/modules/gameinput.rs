@@ -38,6 +38,8 @@ mod impulse;
 pub(crate) mod menumouse;
 pub mod mnk;
 pub mod playstation;
+#[cfg(any(windows, test))]
+mod gyro;
 mod ps5_trigger;
 mod taps;
 mod touchpad;
@@ -49,6 +51,25 @@ pub(crate) use mnk::aim_settings;
 pub(crate) fn f10_open() -> bool {
     mnk::MENU_OPEN.load(Ordering::Relaxed)
 }
+/// The PlayStation pad read over HID that the motors are routed to, i.e. the
+/// one the title's input comes from ([`Hub::poll`]; `NO_HID`: none), for
+/// [`take_gyro`].
+static ACTIVE_HID: AtomicU64 = AtomicU64::new(NO_HID);
+const NO_HID: u64 = u64::MAX;
+
+/// Copy the selected device ID before locking the HID readers.
+pub(crate) fn take_gyro() -> [f32; 2] {
+    #[cfg(windows)]
+    {
+        let active = Some(ACTIVE_HID.load(Ordering::Relaxed)).filter(|&id| id != NO_HID);
+        playstation::take_gyro(active)
+    }
+    #[cfg(not(windows))]
+    {
+        [0.0; 2]
+    }
+}
+
 mod script;
 mod sdl;
 mod stats;
@@ -1641,6 +1662,11 @@ impl Hub {
                 }
             }
             auto.motor_targets(mode, &raw_pads, reports, &mut targets);
+            let hid = targets.iter().find_map(|target| match target {
+                MotorTarget::Hid(id) => Some(*id),
+                MotorTarget::Host(_) => None,
+            });
+            ACTIVE_HID.store(hid.unwrap_or(NO_HID), Ordering::Relaxed);
             let impulse_pad = |target: &MotorTarget| matches!(target, MotorTarget::Host(slot) if trigger_motors[*slot]);
             self.impulse_pads.store(targets.iter().filter(|target| impulse_pad(target)).count(), Ordering::Relaxed);
             if impulse::active() {

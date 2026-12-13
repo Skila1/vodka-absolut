@@ -146,6 +146,8 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
+static MOUSE_LOOK: AtomicBool = AtomicBool::new(false);
+static GYRO_LOOK: AtomicBool = AtomicBool::new(false);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RIGHT_STICK_OVERRIDE: AtomicBool = AtomicBool::new(false);
 static STICK_ROUTED: AtomicBool = AtomicBool::new(false);
@@ -187,26 +189,31 @@ fn ptr_ok(at: u64) -> bool {
 
 /// The look hook is in: the mouse aims 1:1.
 pub fn installed() -> bool {
-    BASE.load(Ordering::Acquire) != 0
+    MOUSE_LOOK.load(Ordering::Acquire)
 }
 
-/// Installs the look hook if mouse and keyboard is on (`bindings.ini`), its
-/// `NativeAim` not off and the image (`blake3_hex`) is [`BUILD`]. Call
-/// before the title runs.
+pub(crate) fn gyro_installed() -> bool {
+    GYRO_LOOK.load(Ordering::Acquire)
+}
+
+/// Both inputs use the same validated camera update. Controller-only play
+/// must not capture the cursor or start a raw mouse listener.
 pub fn install_for(blake3_hex: &str, base: usize) {
-    let Some(aim) = crate::modules::gameinput::aim_settings() else { return };
-    if !aim.native {
-        tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
+    let aim = crate::modules::gameinput::aim_settings().filter(|a| a.native);
+    let gyro = std::env::var("LARP_DS_GYRO").as_deref() == Ok("1");
+    if aim.is_none() && !gyro {
         return;
     }
     if blake3_hex != BUILD {
-        tracing::info!("mouse aiming: through the right stick (no look hook for this build)");
+        tracing::info!("camera: using right stick (no native look for this build)");
         return;
     }
+    let mouse = aim.is_some();
+    let aim = aim.unwrap_or_default();
     let ads = set_ads_multiplier(aim.ads.unwrap_or(1.0));
     tracing::info!(ads_sensitivity = ads, "mouse aiming: AdsSensitivity (the look's multiplier while aiming on foot)");
-    // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
-    unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) };
+    // SAFETY: the image of [BUILD] at base, before the title runs.
+    unsafe { install_look(base, aim.sensitivity, aim.invert_y, aim.menus, mouse, gyro) };
 }
 
 /// Installs the look hook: `base` the title's image, of [`BUILD`];
@@ -216,6 +223,18 @@ pub fn install_for(blake3_hex: &str, base: usize) {
 /// # Safety
 /// `base` is the mapped title image of [`BUILD`], and no title thread runs.
 pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, menus: bool) {
+    // SAFETY: same preconditions as this entry point.
+    unsafe { install_look(base, sensitivity, invert_y, menus, true, false) };
+}
+
+unsafe fn install_look(
+    base: usize,
+    sensitivity: Option<f32>,
+    invert_y: bool,
+    menus: bool,
+    mouse: bool,
+    gyro: bool,
+) {
     let sens = sensitivity.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(DEFAULT_SENS).clamp(0.00005, 0.05);
     SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
     INVERT_Y.store(invert_y, Ordering::Relaxed);
@@ -231,6 +250,11 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
     // SAFETY: the caller's promise; `hook_entry` compares the prologue first.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
         Ok(()) => {
+            GYRO_LOOK.store(gyro, Ordering::Release);
+            MOUSE_LOOK.store(mouse, Ordering::Release);
+            if !mouse {
+                return;
+            }
             tracing::info!(
                 at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
                 sensitivity = sens,
@@ -302,6 +326,9 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     if block_locked {
         if locked {
             discard_raw();
+            if gyro_installed() {
+                take_gyro_delta(block as usize, now_ms, false);
+            }
         }
         return;
     }
@@ -317,8 +344,13 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     let sens = look_sensitivity(f32::from_bits(SENS_BITS.load(Ordering::Relaxed)), aim, ads);
     let inv_y = INVERT_Y.load(Ordering::Relaxed);
     let scale = [sens * sx, if inv_y { sens * sy } else { -sens * sy }];
-    let (dx, dy) = take_delta(block as usize, now_ms, scale);
-    if dx == 0 && dy == 0 {
+    let (dx, dy) = if installed() { take_delta(block as usize, now_ms, scale) } else { (0, 0) };
+    let [gx, gy] = if gyro_installed() {
+        take_gyro_delta(block as usize, now_ms, gyro_camera_active())
+    } else {
+        [0.0; 2]
+    };
+    if dx == 0 && dy == 0 && gx == 0.0 && gy == 0.0 {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
@@ -326,8 +358,10 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         unsafe {
             // RAGE axes: mouse right turns clockwise (heading down), mouse
             // up (dy < 0) raises the pitch.
-            let dh = -(dx as f32) * sens * sx;
-            let dp = if inv_y { dy as f32 } else { -(dy as f32) } * sens * sy;
+            // The pad provides radians, independent of mouse sensitivity and inversion.
+            let dh = -((dx as f32) * sens + gx) * sx;
+            let mouse_pitch = if inv_y { dy as f32 } else { -(dy as f32) };
+            let dp = (mouse_pitch * sens + gy) * sy;
             let heading = (block as *mut u8).cast::<f32>();
             let pitch = (block as *mut u8).add(0x04).cast::<f32>();
             let (h, p) = (heading.read_unaligned(), pitch.read_unaligned());
@@ -389,6 +423,62 @@ impl TickLock {
         self.locked &= block_locked;
         self.locked
     }
+}
+
+fn gyro_camera_active() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut pid = 0;
+    // SAFETY: querying the foreground window, writing into a live local.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid) };
+    pid == std::process::id()
+        && !crate::modules::gameinput::f10_open()
+        && !larp_gpu::pipeline::holding_input()
+        && menu_or_paused().is_none()
+        && !radial_wheel_active()
+}
+
+// Separate from the mouse latch: a cursor unlock or raw-input reset must
+// never consume controller angles. Blending cameras share the same turn.
+#[derive(Default)]
+struct GyroLatch {
+    block: usize,
+    us: u64,
+    ms: u32,
+    angle: [f32; 2],
+}
+
+impl GyroLatch {
+    fn sample(
+        &mut self,
+        block: usize,
+        now: u64,
+        engine_ms: u32,
+        active: bool,
+        drain: impl FnOnce() -> [f32; 2],
+    ) -> [f32; 2] {
+        if active && share_latched(self.block, block, self.us, now, self.ms, engine_ms) {
+            return self.angle;
+        }
+        let angle = drain();
+        // Drain even when look is blocked so no old movement is paid back
+        // after a menu, loss of focus or a long gap between camera updates.
+        self.angle = if active && self.block != 0 && now.saturating_sub(self.us) <= STALE_US {
+            angle
+        } else {
+            [0.0; 2]
+        };
+        self.block = if active { block } else { 0 };
+        self.us = now;
+        self.ms = engine_ms;
+        self.angle
+    }
+}
+
+fn take_gyro_delta(block: usize, engine_ms: u32, active: bool) -> [f32; 2] {
+    static LATCH: std::sync::LazyLock<std::sync::Mutex<GyroLatch>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut latch = LATCH.lock().unwrap_or_else(|e| e.into_inner());
+    latch.sample(block, now_us(), engine_ms, active, crate::modules::gameinput::take_gyro)
 }
 
 /// The counts for one run of the look on `block`.
@@ -2083,6 +2173,19 @@ mod tests {
         pair.add(42, -99);
         pair.clear();
         assert_eq!(pair.take(), (0, 0));
+    }
+
+    #[test]
+    fn gyro_shares_blended_frames_and_discards_blocked_or_stale_motion() {
+        let mut latch = super::GyroLatch::default();
+        let delta = || [0.01, -0.02];
+        assert_eq!(latch.sample(1, 1000, 1, true, delta), [0.0; 2]);
+        assert_eq!(latch.sample(1, 34000, 34, true, delta), delta());
+        assert_eq!(latch.sample(2, 34100, 34, true, || panic!("drained twice")), delta());
+        assert_eq!(latch.sample(1, 67000, 67, false, delta), [0.0; 2]);
+        assert_eq!(latch.sample(1, 100000, 100, true, delta), [0.0; 2]);
+        assert_eq!(latch.sample(1, 133000, 133, true, delta), delta());
+        assert_eq!(latch.sample(1, 400000, 400, true, delta), [0.0; 2]);
     }
 
     #[test]

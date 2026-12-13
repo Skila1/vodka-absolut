@@ -1105,7 +1105,7 @@ pub(super) fn release_report(
 }
 
 #[cfg(windows)]
-pub(super) use host::{device_paths, hid_paths, pads_into, rumble, stop_rumble};
+pub(super) use host::{device_paths, hid_paths, pads_into, rumble, stop_rumble, take_gyro};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -1226,6 +1226,7 @@ mod host {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
     use std::time::{Duration, Instant};
+    use super::super::gyro;
 
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
@@ -1282,6 +1283,7 @@ mod host {
         mac: Option<[u8; 6]>,
         /// `None` until the first report, and while the pad is silent.
         state: Option<PadState>,
+        motion: Option<gyro::Motion>,
         /// Active virtual D-pad button pulse emitted by a touchpad swipe, merged
         /// on poll until its expiration so it never sticks if HID reports pause.
         touch_pulse: Option<(u32, Instant)>,
@@ -1311,6 +1313,9 @@ mod host {
         out.clear();
         out.extend(pads.iter().filter_map(|pad| {
             let mut state = pad.state?;
+            if let Some(motion) = pad.motion {
+                motion.blend(now, &mut state.right_x, &mut state.right_y);
+            }
             if let Some((buttons, expires)) = pad.touch_pulse
                 && now < expires
             {
@@ -1318,6 +1323,22 @@ mod host {
             }
             Some((pad.id, state))
         }));
+    }
+
+    /// Drain all connections so a pad taking over never replays old movement.
+    /// Only the first HID pad selected by GameInput can turn the camera.
+    pub(in super::super) fn take_gyro(active: Option<u64>) -> [f32; 2] {
+        let now = Instant::now();
+        let mut delta = [0.0; 2];
+        for pad in lock().iter_mut() {
+            if let Some(motion) = pad.motion.as_mut() {
+                let angle = motion.drain(now);
+                if Some(pad.id) == active {
+                    delta = angle;
+                }
+            }
+        }
+        delta
     }
 
     fn fill_states(pads: &[Pad], out: &mut Vec<(u64, PadState)>) {
@@ -1418,6 +1439,7 @@ mod host {
             path: Vec::new(),
             mac: None,
             state: None,
+            motion: None,
             touch_pulse: None,
             rumble: super::super::Feedback::current().motors(0x8000, 0x4000),
             releasing,
@@ -1439,6 +1461,7 @@ mod host {
             path: Vec::new(),
             mac: None,
             state,
+            motion: None,
             touch_pulse,
             rumble: Motors::default(),
             releasing: false,
@@ -1660,6 +1683,11 @@ mod host {
                 unsafe { CloseHandle(handle) };
                 continue;
             }
+            // address() reuses the calibration buffer. Keep one tracker per physical pad.
+            let tracker = match pad {
+                Sony::DualSense => gyro::Tracker::from_env(&reports.feature),
+                Sony::DualShock4 => None,
+            };
             let mac = address(handle, pad, bluetooth, &mut reports.feature);
             static NEXT_ID: AtomicU64 = AtomicU64::new(0);
             let raw = handle as usize;
@@ -1677,6 +1705,7 @@ mod host {
                             path: path.clone(),
                             mac,
                             state: None,
+                            motion: None,
                             touch_pulse: None,
                             rumble: Motors::default(),
                             releasing: false,
@@ -1710,7 +1739,7 @@ mod host {
             }
             if let Err(error) = std::thread::Builder::new()
                 .name("PlayStation pad reader".into())
-                .spawn(move || read(raw as HANDLE, id, link, reports))
+                .spawn(move || read(raw as HANDLE, id, link, reports, tracker))
             {
                 on_pad_disconnected(id);
                 // SAFETY: just opened, and no reader has it.
@@ -1740,17 +1769,31 @@ mod host {
     /// reports it sends the pad the motor speeds the title asked for, when
     /// they changed: here rather than on the title's thread, which a write
     /// to a pad that went quiet would hold up.
-    fn read(handle: HANDLE, id: u64, link: Link, mut reports: Reports) {
+    fn read(
+        handle: HANDLE,
+        id: u64,
+        link: Link,
+        mut reports: Reports,
+        mut tracker: Option<gyro::Tracker>,
+    ) {
         let Link {
             pad: kind,
             dongle,
             bluetooth,
         } = link;
+        if let Some(gyro) = tracker.as_mut() {
+            let native = crate::mouselook::gyro_installed();
+            if native {
+                gyro.use_native_look();
+            }
+            tracing::info!(native, bluetooth, "DualSense gyro: physical L2, native camera when available");
+        }
         // Sets the state (and optional touchpad pulse update), returning the
         // motor speeds the title wants.
-        let set = |state: Option<PadState>, pulse: Option<Option<(u32, Instant)>>| {
+        let set = |state: Option<PadState>, pulse: Option<Option<(u32, Instant)>>, motion| {
             lock().iter_mut().find(|pad| pad.id == id).map(|pad| {
                 pad.state = state;
+                gyro::Motion::record(&mut pad.motion, motion);
                 if let Some(pulse) = pulse {
                     pad.touch_pulse = pulse;
                 }
@@ -1886,7 +1929,7 @@ mod host {
                 // Silent: whatever was held is not held any more, and the
                 // pad may be gone without the read failing.
                 touchpad.reset();
-                set(None, Some(None));
+                set(None, Some(None), None);
                 if !full_reports(handle, kind, &mut reports.feature) {
                     // SAFETY: cancel the read and wait for it to end, so
                     // nothing writes into the input buffer once we return.
@@ -1900,12 +1943,17 @@ mod host {
             let report = &reports.input[..got as usize];
             // The adapter without a pad: nothing held, and no pad listed.
             let mut pulse_update: Option<Option<(u32, Instant)>> = None;
+            let mut motion = None;
             let state = if dongle && dongle_empty(report) {
                 touchpad.reset();
                 pulse_update = Some(None);
                 Some(None)
             } else {
                 parse(kind, report, bluetooth).map(|mut state| {
+                    // Read L2 before merging other pads, keyboard or mouse bindings.
+                    if let Some(tracker) = tracker.as_mut() {
+                        motion = tracker.sample(report, bluetooth, state.left_trigger, Instant::now());
+                    }
                     if touchpad_mode != super::super::touchpad::TouchpadMode::Off {
                         let packets =
                             super::super::touchpad::parse_report(kind, report, bluetooth);
@@ -1937,7 +1985,7 @@ mod host {
                 })
             };
             if let Some(state) = state
-                && let Some(asked) = set(state, pulse_update)
+                && let Some(asked) = set(state, pulse_update, motion)
             {
                 request = asked;
             }
@@ -2290,6 +2338,28 @@ mod tests {
     fn at_rest(v: f32) -> bool {
         v.abs() < 0.01
     }
+    #[test]
+    fn gyro_uses_only_physical_usb_l2_and_keeps_stick_and_buttons() {
+        use super::super::gyro::Tracker;
+        let mut tracker = Tracker::new(&[], 1.0, 1.0, 8.0);
+        let mut report = dualsense_usb([128, 128, 180, 128], [0, 255], [0x28, 0, 0]);
+        report[18..20].copy_from_slice(&(-320_i16).to_le_bytes());
+        let now = std::time::Instant::now();
+        for l2 in [0, 255, 0] {
+            report[5] = l2;
+            let physical = parse(Sony::DualSense, &report, false).unwrap();
+            let mut pad = physical;
+            let motion = tracker.sample(&report, false, physical.left_trigger, now);
+            if l2 == 0 {
+                assert!(motion.is_none());
+            } else {
+                motion.unwrap().blend(now, &mut pad.right_x, &mut pad.right_y);
+                assert!(pad.right_x > physical.right_x);
+                assert_eq!(PadState { right_x: physical.right_x, ..pad }, physical);
+            }
+        }
+    }
+
 
     #[test]
     fn a_dualsense_on_usb_reads_as_a_console_pad() {

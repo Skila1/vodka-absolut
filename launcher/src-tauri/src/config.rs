@@ -116,6 +116,11 @@ pub struct LaunchOptions {
     pub ds_lightbar: String,
     pub ds_haptics: bool,
     pub xbox_triggers: String,
+    pub ds_gyro: bool,
+    pub ds_gyro_x: Option<i64>,
+    pub ds_gyro_y: Option<i64>,
+    pub ds_gyro_invert_y: bool,
+    pub ds_gyro_smoothing: String,
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
@@ -161,6 +166,11 @@ impl Default for LaunchOptions {
             ds_lightbar: "dynamic".into(),
             ds_haptics: true,
             xbox_triggers: "off".into(),
+            ds_gyro: false,
+            ds_gyro_x: Some(100),
+            ds_gyro_y: Some(100),
+            ds_gyro_invert_y: false,
+            ds_gyro_smoothing: "low".into(),
             dstorage_cache_gb: None,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
@@ -397,6 +407,14 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         let options = &self.launch;
+        ensure!(
+            [options.ds_gyro_x, options.ds_gyro_y].into_iter().flatten().all(|v| (1..=300).contains(&v)),
+            "Choose gyro sensitivity between 1% and 300%"
+        );
+        ensure!(
+            matches!(options.ds_gyro_smoothing.as_str(), "off" | "low" | "medium" | "high"),
+            "Choose a gyro smoothing level"
+        );
         ensure!(
             matches!(options.console.as_str(), "series-x" | "series-s"),
             "Choose a console"
@@ -648,6 +666,24 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gyro_defaults_and_validation() {
+        let mut config: Config = serde_json::from_str(r#"{"launch":{"dsHaptics":true}}"#).unwrap();
+        assert!(!config.launch.ds_gyro);
+        assert_eq!(config.launch.ds_gyro_x, Some(100));
+        assert_eq!(config.launch.ds_gyro_smoothing, "low");
+        config.launch.ds_gyro = true;
+        config.launch.ds_gyro_x = None;
+        config.validate().unwrap();
+        let json = serde_json::to_value(&config).unwrap();
+        assert_eq!(json["launch"]["dsGyro"], true);
+        config.launch.ds_gyro_y = Some(301);
+        assert!(config.validate().is_err());
+        config.launch.ds_gyro_y = Some(1);
+        config.launch.ds_gyro_smoothing = "unknown".into();
+        assert!(config.validate().is_err());
+    }
+
 
     #[test]
     fn playstation_input_migrates_the_checkbox_and_round_trips_one_choice() {

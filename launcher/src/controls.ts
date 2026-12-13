@@ -182,6 +182,45 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
+    key: 'dsGyro',
+    label: 'Gyroscope Aiming (Hold L2)',
+    description: 'Turn your DualSense while holding L2 to move the camera, including when driving. Applies on next launch.',
+    control: 'toggle',
+  },
+  {
+    key: 'dsGyroX',
+    label: 'Gyro Horizontal Sensitivity',
+    description: 'Adjust how far the camera turns left and right.',
+    control: 'integer',
+    min: 1,
+    max: 300,
+    unit: '%',
+    placeholder: '100',
+  },
+  {
+    key: 'dsGyroY',
+    label: 'Gyro Vertical Sensitivity',
+    description: 'Adjust how far the camera moves up and down.',
+    control: 'integer',
+    min: 1,
+    max: 300,
+    unit: '%',
+    placeholder: '100',
+  },
+  {
+    key: 'dsGyroInvertY',
+    label: 'Invert Gyro Vertical Axis',
+    description: 'Reverse vertical gyro movement. The physical stick is unchanged.',
+    control: 'toggle',
+  },
+  {
+    key: 'dsGyroSmoothing',
+    label: 'Gyro Smoothing',
+    description: 'Higher smoothing reduces jitter and adds a small delay.',
+    control: 'select',
+    choices: [['off', 'Off'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High']],
+  },
+  {
     key: 'ultrawide',
     label: 'Ultrawide',
     description: 'Fits the game and menus to a wide screen.',
@@ -520,7 +559,10 @@ export const graphicsTabFields: string[] = [
 export const hdrSliderFields: string[] = ['hdr_peak_brightness', 'hdr_black_level', 'hdr_brightness', 'hdr_paper_white']
 
 /** DualSense options shown on the Controls page. */
-export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics', 'dsTouchpadMapSpeed']
+export const dualsenseFields: string[] = [
+  'dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics', 'dsTouchpadMapSpeed',
+  'dsGyro', 'dsGyroX', 'dsGyroY', 'dsGyroInvertY', 'dsGyroSmoothing',
+]
 
 /** Post-processing & screen effect toggles shown under Graphics. */
 export const postfxFields: string[] = [
