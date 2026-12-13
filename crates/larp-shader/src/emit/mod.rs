@@ -225,9 +225,31 @@ pub(crate) const FAST_FP: u32 = 512;
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
+///
+/// On an AMD host with `LARP_SHADER_OPT` unset, fast float math (`FAST_FP` and
+/// `FAST_MUL_LEGACY`) is left out ([`amd_strict_fp`]): it is read at each call,
+/// after the host device says its vendor, so the cache key and translation agree.
 pub fn shader_opt() -> u32 {
-    static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+    static PASSES: std::sync::OnceLock<(u32, bool)> = std::sync::OnceLock::new();
+    let (passes, asked) = *PASSES.get_or_init(|| {
+        let value = std::env::var("LARP_SHADER_OPT").ok();
+        let asked = value.as_deref().is_some_and(|v| !v.trim().is_empty());
+        (parse_shader_opt(value.as_deref()), asked)
+    });
+    if !asked && amd_strict_fp() {
+        passes & !(FAST_FP | FAST_MUL_LEGACY)
+    } else {
+        passes
+    }
+}
+
+/// Whether an AMD host runs the translation without fast float math (`LARP_AMD_FAST_FP=1`
+/// keeps it): with it, lighting programs produced solid black patches in shaded areas on
+/// RX 6000 and RX 7000 cards where NaN/Inf from fast math spreads through indirect light.
+pub fn amd_strict_fp() -> bool {
+    static KEEP_FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    lower::host_is_amd()
+        && !*KEEP_FAST.get_or_init(|| std::env::var("LARP_AMD_FAST_FP").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or
