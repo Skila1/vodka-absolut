@@ -42,6 +42,8 @@ For trigger vibration on an Xbox One or Series controller, choose a strength in 
 
 Keep `vodka-launcher.exe` beside `vodka.exe`. Start on **Play**, choose your game folder and install the recommended files under **Runtimes**. Use **Repair** for files that fail verification. Set graphics options on **Play** and remap keys in **Settings → Controls**. Changes save automatically. If the launcher reports a missing Microsoft Edge WebView2 Runtime, install or repair the Evergreen Runtime and reopen the launcher. The `vodka.exe` command line works without WebView2.
 
+To start the game from Playnite or another front-end, open **Settings → Game & Paths** and choose **Create Shortcut**. This adds `VODKA Play.lnk` beside `vodka.exe`; add it as the game's executable. The shortcut runs `vodka-launcher.exe --play`, which starts the game without opening the launcher window, uses your current launcher settings and exits when the game closes. If the game can't start, an error dialog explains why.
+
 To watch the opening videos, turn off **Settings → Game & Paths → Skip Intro Movies** before starting the game.
 
 **Go back to an older version** in **Settings → Game & Paths → Previous versions**. Select an eligible stable release from v0.4.15 onward, then confirm **Install and restart**. This changes the VODKA launcher and runtime together. Game files, saves and caches stay in place. Older launchers may ignore newer settings, so keep a copy of custom settings and shaders. Use **Check updates** to return to the latest release.

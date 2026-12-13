@@ -955,6 +955,9 @@ function updateChrome(): void {
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-runtime]')) {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || btn.dataset.unavailable === 'true'
   }
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="create-shortcut"]')) {
+    btn.disabled = starting || updateInstalling || !ready
+  }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="install-dlss-fg"]')) {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
   }
@@ -2468,6 +2471,17 @@ function drawSettingsTabContent(): void {
               <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>${tx('Apply NV Profile')}</span></button>
             </div>
           </div>` : ''}
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row">
+                <span class="setting-label">${tx('Play Shortcut')}</span>
+              </div>
+              <p class="setting-desc">${tx('Creates “VODKA Play” beside vodka.exe for Playnite or other launchers. It always uses your current settings.')}</p>
+            </div>
+            <div class="setting-control-cell">
+              <button type="button" class="btn sm" data-action="create-shortcut">${icons.shortcut}<span>${config.launch.playShortcut ? tx('Recreate Shortcut') : tx('Create Shortcut')}</span></button>
+            </div>
+          </div>
         </div>
       </div>`)
     updateChrome()
@@ -4211,6 +4225,18 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'open-logs':
       await invoke<void>('open_logs')
       break
+    case 'create-shortcut':
+      try {
+        await flushSettingWrites()
+        await Promise.all([configQueue, settingsQueue])
+        const path = await invoke<string>('create_shortcut', { config })
+        config.launch.playShortcut = true
+        setNotice(t('Shortcut created: {0}', path))
+        drawSettingsTabContent()
+      } catch (error) {
+        setNotice(error, true)
+      }
+      break
     case 'open-link':
       await invoke<void>('open_link', { name: triggerBtn?.dataset.link ?? '' })
       break
@@ -5082,6 +5108,9 @@ function mountShell(): void {
             <span class="dot live"></span>
             <span class="live-chip-label" id="topbar-live-label"></span>
           </span>
+        </button>
+        <button type="button" class="btn text" data-action="create-shortcut" title="${tx('Creates “VODKA Play” beside vodka.exe for Playnite or other launchers. It always uses your current settings.')}">
+          ${icons.shortcut}<span>${tx('Create Shortcut')}</span>
         </button>
         <button type="button" class="btn text" data-process="shaders" disabled>
           ${icons.shaders}<span>${tx('Prepare Shaders')}</span>

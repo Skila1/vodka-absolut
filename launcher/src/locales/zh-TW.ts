@@ -1317,4 +1317,9 @@ export default {
   "NVIDIA Streamline Required": "需要 NVIDIA Streamline",
   "Install NVIDIA Streamline for native DLSS Frame Generation.": "安裝 NVIDIA Streamline 以啟用原生 DLSS 影格生成。",
   "Install Streamline": "安裝 Streamline",
+  "Play Shortcut": "遊戲捷徑",
+  "Creates “VODKA Play” beside vodka.exe for Playnite or other launchers. It always uses your current settings.": "在 vodka.exe 旁建立「VODKA Play」，供 Playnite 或其他啟動器使用。一律使用你目前的設定。",
+  "Create Shortcut": "建立捷徑",
+  "Recreate Shortcut": "重新建立捷徑",
+  "Shortcut created: {0}": "已建立捷徑：{0}"
 } satisfies Record<string, string>

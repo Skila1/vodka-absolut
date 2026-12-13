@@ -951,6 +951,7 @@ impl Runner {
         config: Config,
         kind: Kind,
         changes: Values,
+        headless: bool,
     ) -> Result<()> {
         let mut active = self.active.lock().unwrap();
         ensure!(active.kind.is_none(), "An operation is already running");
@@ -1053,8 +1054,18 @@ impl Runner {
                 }
             };
             output.note(&message);
-            output.message(message);
+            output.message(message.clone());
             *active = Active::default();
+            drop(active);
+            if headless {
+                // Started from the Play shortcut (`--play`): there is no window to
+                // show the result in, so report a failure in a dialog and exit.
+                let failed = output.status.failed;
+                if failed {
+                    crate::show_error(&output.app, &message);
+                }
+                output.app.exit(i32::from(failed));
+            }
         });
         Ok(())
     }

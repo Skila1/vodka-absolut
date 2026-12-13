@@ -11,6 +11,7 @@ mod profiles;
 mod runtimes;
 mod save_import;
 mod settings;
+mod shortcut;
 mod updater;
 
 use std::{
@@ -24,6 +25,7 @@ use config::{Config, LaunchOptions, validate_path};
 use serde::Serialize;
 use settings::Values;
 use tauri::{AppHandle, Manager, State, WindowEvent, async_runtime};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 #[derive(Clone)]
 struct Launcher {
@@ -58,6 +60,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         Ok(config) => (config, None),
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
     };
+    refresh_shortcut(&config);
     Bootstrap {
         app_version: updater::CURRENT_VERSION.to_owned(),
         system_language: config::system_language(),
@@ -122,7 +125,36 @@ fn updater_drains_saves_rejects_late_writes_and_reopens_only_on_failure() {
 #[tauri::command]
 fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
     let _lock = settings_write(&state.settings_io)?;
-    reply(config.save(&state.base))
+    config.save(&state.base).map_err(|error| format!("{error:#}"))?;
+    refresh_shortcut(&config);
+    Ok(())
+}
+
+/// Keeps a Play shortcut the user created pointing at this launcher, beside the
+/// configured vodka.exe. Settings need no refresh: `--play` reads them at launch.
+fn refresh_shortcut(config: &Config) {
+    if !config.launch.play_shortcut || config.paths.larp_exe.as_os_str().is_empty() {
+        return;
+    }
+    if let Err(error) = shortcut::write(config) {
+        eprintln!("could not refresh the Play shortcut: {error:#}");
+    }
+}
+
+#[tauri::command]
+async fn create_shortcut(state: State<'_, Launcher>, mut config: Config) -> Reply<PathBuf> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let _lock = settings_write(&state.settings_io).map_err(anyhow::Error::msg)?;
+            let path = shortcut::write(&config)?;
+            config.launch.play_shortcut = true;
+            config.save(&state.base)?;
+            Ok(path)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -206,7 +238,7 @@ fn start_process(
         .try_lock()
         .map_err(|_| "Runtime installation is in progress".to_owned())?;
     let _settings = settings_write(&state.settings_io)?;
-    reply(state.runner.start(app, &state.base, config, kind, changes))
+    reply(state.runner.start(app, &state.base, config, kind, changes, false))
 }
 
 #[tauri::command]
@@ -510,11 +542,21 @@ fn webview_guidance_only_appears_when_runtime_detection_fails() {
     assert!(!other.contains("WebView2"));
 }
 
+/// Reports a Play shortcut failure, when there is no launcher window to show it in.
+pub(crate) fn show_error(app: &AppHandle, message: &str) {
+    app.dialog()
+        .message(format!("{message}\n\nOpen vodka-launcher.exe to fix this."))
+        .kind(MessageDialogKind::Error)
+        .title("VODKA")
+        .blocking_show();
+}
+
 fn main() {
     std::hint::black_box(BUILD_ID);
+    let headless = std::env::args().any(|arg| arg == shortcut::PLAY_ARG);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
             updater::cleanup_old_launcher();
             let legacy = Path::new("F:/UserData/larp-launcher");
             let portable = std::env::current_exe()
@@ -528,14 +570,40 @@ fn main() {
             } else {
                 app.path().app_config_dir()?
             };
-            let webview_data = base.join("webview");
-            fs::create_dir_all(&webview_data)?;
-            app.manage(Launcher {
-                base,
+            let launcher = Launcher {
+                base: base.clone(),
                 operations: Arc::default(),
                 settings_io: Arc::default(),
                 runner: process::Runner::default(),
-            });
+            };
+            app.manage(launcher.clone());
+            if headless {
+                // `vodka-launcher.exe --play` (the Play shortcut): no window, play
+                // with the saved settings, and exit when the game does.
+                let handle = app.handle().clone();
+                let started = Config::load(&base).and_then(|config| {
+                    launcher.runner.start(
+                        handle.clone(),
+                        &base,
+                        config,
+                        process::Kind::Play,
+                        Values::default(),
+                        true,
+                    )
+                });
+                if let Err(error) = started {
+                    // `setup` runs on the main thread, where a blocking dialog
+                    // would stall the event loop it needs.
+                    let message = format!("{error:#}");
+                    std::thread::spawn(move || {
+                        show_error(&handle, &message);
+                        handle.exit(1);
+                    });
+                }
+                return Ok(());
+            }
+            let webview_data = base.join("webview");
+            fs::create_dir_all(&webview_data)?;
             let window = &app.config().app.windows[0];
             let result = tauri::WebviewWindowBuilder::from_config(app, window)?
                 .data_directory(webview_data)
@@ -570,6 +638,7 @@ fn main() {
             reset_bindings,
             start_process,
             stop_process,
+            create_shortcut,
             runtime_status,
             install_runtimes,
             import_runtime,

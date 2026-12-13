@@ -1288,4 +1288,9 @@ export default {
   "NVIDIA Streamline Required": "NVIDIA Streamline 필요",
   "Install NVIDIA Streamline for native DLSS Frame Generation.": "네이티브 DLSS 프레임 생성을 위해 NVIDIA Streamline을 설치하세요.",
   "Install Streamline": "Streamline 설치",
+  "Play Shortcut": "플레이 바로 가기",
+  "Creates “VODKA Play” beside vodka.exe for Playnite or other launchers. It always uses your current settings.": "Playnite 또는 다른 런처용으로 vodka.exe 옆에 “VODKA Play”를 만듭니다. 항상 현재 설정을 사용합니다.",
+  "Create Shortcut": "바로 가기 만들기",
+  "Recreate Shortcut": "바로 가기 다시 만들기",
+  "Shortcut created: {0}": "바로 가기를 만들었습니다: {0}"
 } satisfies Record<string, string>

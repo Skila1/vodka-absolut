@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Settings in the game's own menu (experimental):** with `LARP_NATIVE_MENU=1`, VODKA's settings appear as a VODKA tab of the game's settings menu (Pause → Settings) on build 1.0.2.1, with switches, sliders and steppers that change `settings.ini` through `F10`'s checks and `F10`'s change. On that tab the game's RESTORE DEFAULT and RESTORE ALL prompts are dim and do nothing; `F10`, or a stepper's first entry, sets an option back to `default`. A change made in the game's own rows to a setting `settings.ini` also sets is now kept instead of being put back, and leaving the game's menu after a VODKA change no longer brings back an older value (with the same switch). Off by default; other builds are left as they are.
+- Added **Create Shortcut** to Settings → Game & Paths. It creates `VODKA Play.lnk` beside `vodka.exe` for Playnite and other front-ends. The shortcut starts the game with your current launcher settings without opening the launcher window, and it is updated if `vodka.exe` or the launcher moves.
 
 ## 0.7.0 - Camera controls, background saves and experimental Radeon support
 

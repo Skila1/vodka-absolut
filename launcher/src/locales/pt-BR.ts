@@ -1072,4 +1072,9 @@ export default {
   "NVIDIA Streamline Required": "NVIDIA Streamline necessário",
   "Install NVIDIA Streamline for native DLSS Frame Generation.": "Instale o NVIDIA Streamline para a geração de quadros nativa do DLSS.",
   "Install Streamline": "Instalar Streamline",
+  "Play Shortcut": "Atalho para jogar",
+  "Creates “VODKA Play” beside vodka.exe for Playnite or other launchers. It always uses your current settings.": "Cria “VODKA Play” ao lado do vodka.exe para o Playnite ou outros launchers. Sempre usa suas configurações atuais.",
+  "Create Shortcut": "Criar atalho",
+  "Recreate Shortcut": "Recriar atalho",
+  "Shortcut created: {0}": "Atalho criado: {0}"
 } satisfies Record<string, string>
