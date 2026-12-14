@@ -168,9 +168,27 @@ static SHARED_COUNTS: Counts = Counts {
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &COUNTS, now: None });
 static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COUNTS, now: None });
 
+/// Owned-copy slab placement defaults on (VGLALALA, vodka#1634).
+fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_COPY_SLAB", "owned-copy slab heaps")
+}
+
 /// A fresh range for an owned copy, or None to commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    SLABS.lock().unwrap_or_else(|e| e.into_inner()).place(size, || make(false))
+    place_owned(&SLABS, size, enabled(), || make(false))
+}
+
+fn place_owned<H: Clone>(
+    slabs: &Mutex<Slabs<H>>,
+    size: u64,
+    enabled: bool,
+    make: impl FnOnce() -> Option<H>,
+) -> Option<(H, u64, Placed)> {
+    if !enabled {
+        return None;
+    }
+    slabs.lock().unwrap_or_else(|e| e.into_inner()).place(size, make)
 }
 
 /// Adapted from larpcity/larp#5400. Retain the heap on the resource
@@ -246,6 +264,19 @@ mod tests {
 
     fn counts() -> &'static Counts {
         Box::leak(Box::default())
+    }
+
+    #[test]
+    fn disabled_copy_slabs_fall_back_without_allocating_or_consuming_a_range() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs { counts: c, now: None });
+        assert!(place_owned(&slabs, ALIGN, false, || unreachable!()).is_none());
+        assert!(place_owned(&slabs, ALIGN, true, || None).is_none());
+        let a = place_owned(&slabs, ALIGN, true, || Some(1u32)).unwrap();
+        assert!(place_owned(&slabs, ALIGN, false, || unreachable!()).is_none());
+        let b = place_owned(&slabs, ALIGN, true, || unreachable!()).unwrap();
+        assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
+        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (2 * ALIGN, HEAP));
     }
 
     #[test]

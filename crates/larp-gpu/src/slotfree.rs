@@ -155,26 +155,54 @@ const COUNTS: usize = 6;
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static MOST: AtomicU64 = AtomicU64::new(0);
 static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
-/// The slots in [`QUEUE`], by their record's address, so host descriptor
-/// mirroring keeps showing a freed slot's view (including buffer views) until
-/// [`send`] finishes waiting for in-flight GPU submissions.
-static WAITING: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
-/// Fast-path count of entries in [`WAITING`] to avoid locking when empty.
-static WAITING_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Adapted from lemonteaau's iceboerg00/larp-amd#209 via vodka-rdna
+/// 1d86ea3. A Radeon draw can still read the descriptor and its stride
+/// after the title has cleared the record. Keep a separate index because
+/// registration must precede that clear, before the slot enters QUEUE.
+#[derive(Default)]
+struct Holds {
+    slots: Mutex<HashSet<u64>>,
+    any: AtomicBool,
+}
 
-/// Whether the `desc_view_pool_free` detour is installed and holding freed
-/// view slots back until in-flight GPU work finishes.
+impl Holds {
+    fn register(&self, slot: u64) {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if slots.insert(slot) && slots.len() == 1 {
+            self.any.store(true, Release);
+        }
+    }
+
+    fn contains(&self, slot: u64) -> bool {
+        self.any.load(Acquire)
+            && self.slots.lock().unwrap_or_else(|e| e.into_inner()).contains(&slot)
+    }
+
+    fn release(&self, ready: &[u64]) {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in ready {
+            slots.remove(slot);
+        }
+        if slots.is_empty() {
+            self.any.store(false, Release);
+        }
+    }
+}
+
+static WAITING: std::sync::LazyLock<Holds> = std::sync::LazyLock::new(Holds::default);
+
+fn track_holds() -> bool {
+    cfg!(feature = "diagnostics") || larp_shader::emit::host_is_amd()
+}
+
+/// The title pool detour owns the eventual return of every freed slot.
 pub(crate) fn active() -> bool {
     PUSH.load(Relaxed) != 0
 }
 
-/// Whether the slot at `slot` (its record's address) waits here for its push
-/// back to the title's pool.
+/// Whether the slot at `slot` (its record's address) waits here for its push.
 pub(crate) fn waits(slot: u64) -> bool {
-    if WAITING_COUNT.load(Acquire) == 0 {
-        return false;
-    }
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&slot))
+    WAITING.contains(slot)
 }
 
 /// The detour is placed: `push` is `desc_view_pool_free` as it was.
@@ -182,21 +210,10 @@ pub fn placed(push: usize) {
     PUSH.store(push, Relaxed);
 }
 
-/// The title freed the view slot at `slot` (its record's address), and the
-/// layer has been told: the record reads as no view from here on, and the
-/// slot goes back to the title's pool when no list in flight can name it
-/// (module comment). The slots that can go back now do.
-pub fn defer(slot: u64) {
-    // Register in WAITING before clearing the record's tag word so a concurrent
-    // HostHeap::make_from that sees tag == 0 always observes waits(slot) == true
-    // and preserves the live host descriptor until in-flight GPU work finishes.
-    if WAITING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(Default::default)
-        .insert(slot)
-    {
-        WAITING_COUNT.fetch_add(1, Release);
+fn clear_record(slot: u64, holds: Option<&Holds>) {
+    // No holds lock spans a record write, a queue lock or a host call.
+    if let Some(holds) = holds {
+        holds.register(slot);
     }
     // A write of the record, counted as the layer's writes are
     // (`crate::descriptor::writing`).
@@ -207,6 +224,14 @@ pub fn defer(slot: u64) {
         // again; the push writes this word.
         unsafe { (slot as *mut u32).write_unaligned(0) };
     }
+}
+
+/// The title freed the view slot at `slot` (its record's address), and the
+/// layer has been told: the record reads as no view from here on, and the
+/// slot goes back to the title's pool when no list in flight can name it
+/// (module comment). The slots that can go back now do.
+pub fn defer(slot: u64) {
+    clear_record(slot, track_holds().then(|| &*WAITING));
     FRAME[DEFERRED].fetch_add(1, Relaxed);
     let push = PUSH.load(Relaxed);
     let (ready, early, waited_frames) = {
@@ -271,16 +296,8 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
         return;
     }
     FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
-    if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        let mut removed = 0usize;
-        for &slot in &ready {
-            if w.remove(&slot) {
-                removed += 1;
-            }
-        }
-        if removed > 0 {
-            WAITING_COUNT.fetch_sub(removed, Release);
-        }
+    if track_holds() {
+        WAITING.release(&ready);
     }
     // SAFETY: `desc_view_pool_free(slot)` as it was, for a slot the title
     // freed and nothing has taken since; a compare-and-exchange loop on the
@@ -304,9 +321,7 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
 #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
 pub(crate) fn nulled(handle: u64, buffer: bool, what: impl FnOnce() -> String, how: impl FnOnce() -> String) -> Option<String> {
     #[cfg(feature = "diagnostics")]
-    if PUSH.load(Relaxed) != 0
-        && WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&handle))
-    {
+    if PUSH.load(Relaxed) != 0 && waits(handle) {
         FRAME[NULLED_WAITING + usize::from(buffer)].fetch_add(1, Relaxed);
         if !buffer {
             let what = what();
@@ -391,6 +406,68 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleared_record_stays_held_on_another_thread_until_the_return() {
+        let holds = Holds::default();
+        let mut words = [1_u32; 8];
+        let slot = words.as_mut_ptr() as u64;
+        let ready = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                ready.wait();
+                assert_eq!(crate::descriptor::read_record::<3>(slot), [0, 1, 1]);
+                assert!(holds.contains(slot));
+            });
+            clear_record(slot, Some(&holds));
+            ready.wait();
+        });
+        holds.release(&[slot]);
+        assert!(!holds.contains(slot));
+        assert_eq!(words[0], 0);
+    }
+
+    #[test]
+    fn forced_return_releases_only_the_oldest_held_slot() {
+        let holds = Holds::default();
+        let mut queue = Queue::new();
+        for slot in 1..=LIMIT as u64 + 1 {
+            queue.push(slot, 1);
+        }
+        holds.register(1);
+        holds.register(2);
+        let (ready, early, _) = queue.take_ready(1, 0, 0);
+        assert_eq!(early, 1);
+        assert_eq!(ready, [1]);
+        holds.release(&ready);
+        assert!(!holds.contains(1));
+        assert!(holds.contains(2));
+    }
+
+    #[test]
+    fn held_views_survive_the_frame_and_submission_gates_until_reuse() {
+        let holds = Holds::default();
+        let mut queue = Queue::new();
+        for (slot, frame) in [(32, 1), (64, 2)] {
+            holds.register(slot);
+            assert!(holds.contains(slot));
+            queue.push(slot, frame);
+        }
+        assert!(queue.take_ready(FRAMES, 9, 9).0.is_empty());
+        assert!(queue.take_ready(FRAMES + 1, 10, 9).0.is_empty());
+        assert!(holds.contains(32));
+        let ready = queue.take_ready(FRAMES + 1, 11, 10).0;
+        assert_eq!(ready, [32]);
+        holds.release(&ready);
+        assert!(!holds.contains(32));
+        assert!(holds.contains(64));
+        holds.register(32);
+        holds.release(&queue.take_ready(FRAMES + 2, 11, 11).0);
+        assert!(!holds.contains(64));
+        assert!(holds.contains(32));
+        holds.release(&[32]);
+        assert!(!holds.contains(32));
+    }
 
     fn ref_take_ready(
         q: &mut VecDeque<Waiting>,

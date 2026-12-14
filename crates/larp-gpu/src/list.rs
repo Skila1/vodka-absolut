@@ -136,6 +136,12 @@ struct List {
     thin: thin::Front,
 }
 
+impl Drop for List {
+    fn drop(&mut self) {
+        crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
+    }
+}
+
 /// One part of a title list cut at its waits: the waits the queue stands
 /// at, then the host list that runs once they are met.
 struct Part {
@@ -959,6 +965,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    crate::dlssfg::discard_recording(this);
     larp_tracy::title_thread_name("title: records lists");
     let _zone = larp_tracy::zone!("list: reset");
     // Every submission of the list has run (submissions are waited for).
@@ -1175,9 +1182,12 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         }
         return false;
     }
-    let (Some(from), Some(to), Some(host)) =
-        (crate::shadow::find(src, len), crate::shadow::find(dst, len), crate::host::host())
-    else {
+    // A failed initial upload cannot become a deferred title-memory
+    // copy. The caller can recycle the source as soon as recording ends.
+    // No command was recorded, and the next lookup may try again.
+    let Ok(from) = crate::shadow::try_find(src, len) else { return true };
+    let Ok(to) = crate::shadow::try_find(dst, len) else { return true };
+    let (Some(from), Some(to), Some(host)) = (from, to, crate::host::host()) else {
         // Only a buffer object's source: done in title memory, which holds
         // its bytes.
         if !owned_side {
@@ -1232,6 +1242,35 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     }
     crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
     true
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires an isolated D3D12 device and queued object uploads"]
+fn refused_initial_upload_never_defers_a_recyclable_source() {
+    use crate::shadow::{self, first_upload_tests::{refuse_once, with_object}};
+
+    let host = crate::host::host().expect("D3D12 device");
+    let list = host.new_list().unwrap();
+    with_object(|bytes| {
+        let src = bytes.as_ptr() as u64;
+        let mut destination = [0u8; 256];
+        let dst = destination.as_mut_ptr() as u64;
+        assert!(crate::bufobj::in_one(src as usize, destination.len()));
+        assert!(!crate::regions::owned(dst as usize, destination.len()));
+        // All three recording paths schedule a deferred CPU read on false.
+        let handled = refuse_once(|| copy_owned(&list, dst, src, destination.len() as u64));
+        assert!(handled, "deferred a read of memory the title is free to recycle");
+        assert!(!shadow::owned_sends_waiting());
+        bytes.fill(0x79);
+        assert_eq!(destination, [0; 256]);
+        let copy = shadow::try_find(src, 256).unwrap().unwrap();
+        let sends = shadow::owned_sends(0);
+        assert_eq!(sends.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&copy, &sends[0].copy));
+    });
+    list.close();
+    list.release();
 }
 
 /// Buffer to buffer: both are host memory, copied at submission (on the
@@ -2482,31 +2521,50 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    let buffer = |resource, offset| {
+        crate::resource::buffer_bytes(resource).map(|(p, width)| crate::indirect::Buffer {
+            base: p as u64,
+            width,
+            offset,
+        })
+    };
+    let source = buffer(arguments, offset);
+    let counter = buffer(count, count_offset);
     let mut ran = false;
-    if let ([[kind, ..]], Some(address)) = (args, address)
-        && (count.is_null() || counter.is_some())
-    {
+    if let [[kind, ..]] = args {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        let spec = (kind, stride, max);
+        let records = source
+            .filter(|_| count.is_null() || counter.is_some())
+            .and_then(|src| crate::indirect::records(spec, src, counter));
+        // A valid zero-count command reads no argument records and cannot
+        // affect a query. In particular, offset == width needs no shadow.
+        if max == 0 && records.is_some() {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        if records.is_none() {
+            crate::pipeline::note_why(format!(
+                "invalid indirect buffers: kind {kind}, stride {stride}, max {max}, offset {offset}, width {:?}, count offset {count_offset}, count width {:?}",
+                source.map(|b| b.width),
+                counter.map(|b| b.width),
+            ));
+        }
         with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            ran = records.is_some_and(|r| s.execute_indirect(list, spec, r));
             if kind != DISPATCH {
                 s.queried(list, ran);
             }
         });
-    } else {
-        #[cfg(feature = "diagnostics")]
-        crate::pipeline::note_why(format!(
-            "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
-            address.is_some(),
-            count.is_null() || counter.is_some()
-        ));
     }
     if ran {
         return;
+    }
+    #[cfg(feature = "diagnostics")]
+    if !matches!(args, [[_, ..]]) {
+        crate::pipeline::note_why(format!("unsupported indirect signature {args:?}"));
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     thread_local! {
@@ -2527,7 +2585,9 @@ extern "system" fn execute_indirect(
             stride,
             ?args,
             max,
-            address = ?address.map(|a| format!("{a:#x}")),
+            address = ?source.and_then(|b| b.base.checked_add(b.offset)).map(|a| format!("{a:#x}")),
+            width = ?source.map(|b| b.width),
+            offset,
             counted = !count.is_null(),
             "indirect execution: dropped (said once per signature)"
         );

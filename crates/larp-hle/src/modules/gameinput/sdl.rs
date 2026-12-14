@@ -256,6 +256,7 @@ fn is_playstation_name(name: &str) -> bool {
 /// A slot's pad as the poll reads it.
 #[derive(Clone, Copy)]
 struct Snapshot {
+    id: u32,
     state: PadState,
     /// What is down, in [`Packets`]' layout.
     down: u32,
@@ -282,13 +283,13 @@ pub(super) struct Sdl {
 }
 
 impl Source for Sdl {
-    fn pad(&mut self, slot: usize) -> Option<PadState> {
+    fn pad(&mut self, slot: usize) -> Option<(PadState, u32)> {
         let Some(pad) = lock(&self.shared.pads)[slot] else {
             self.packets.gone(slot);
             return None;
         };
         self.packets.read(slot, pad.changes, pad.down);
-        Some(pad.state)
+        Some((pad.state, pad.id))
     }
 
     fn pad_is_playstation(&self, slot: usize) -> bool {
@@ -558,6 +559,7 @@ impl Thread<'_> {
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
+                id,
                 state: raw.state(),
                 down: raw.down(),
                 changes: self.changes[slot],
@@ -579,6 +581,7 @@ impl Thread<'_> {
                 pad.raw = raw;
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
                 changed[slot] = Some(Snapshot {
+                    id: pad.id,
                     state: raw.state(),
                     down: raw.down(),
                     changes: self.changes[slot],

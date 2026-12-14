@@ -38,6 +38,10 @@ jobs:
           ref: ${{ github.event.inputs.tag || github.ref }}
           persist-credentials: false
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -66,7 +70,7 @@ jobs:
           }
 
       - name: Build the release
-        run: .\scripts\build-release.ps1
+        run: .\scripts\build-release.ps1 -WithLinux
 
       - name: Extract release notes from CHANGELOG.md
         run: |
@@ -82,7 +86,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $assets = @('dist\vodka-win64.zip', 'dist\SHA256SUMS.txt')
-          foreach ($optional in @('dist\VODKA-Setup.exe', 'dist\SHA256SUMS.txt.sig')) {
+          foreach ($optional in @('dist\VODKA-Setup.exe', 'dist\vodka-linux-x86_64.tar.gz', 'dist\SHA256SUMS.txt.sig')) {
             if (Test-Path -LiteralPath $optional) { $assets += $optional }
           }
           # The launcher ignores drafts and pre-releases, so publish a full release.

@@ -439,6 +439,19 @@ pub(crate) fn forget(resource: usize) {
     release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
 }
 
+/// Non-consuming check of the work in [`written`] for send-as-prepared
+/// (adapted from CUWF, vodka #1048). Registration publishes the buffer and
+/// any first copy together under KEPT. A later registration is still picked
+/// up by [`written`], which alone drains the pending copies.
+pub(crate) fn will_copy(writes: &[usize]) -> bool {
+    let kepts = kept();
+    copies_written(writes, &kepts.by_resource, !kepts.first.is_empty())
+}
+
+fn copies_written<T>(writes: &[usize], buffered: &HashMap<usize, T>, owed: bool) -> bool {
+    owed || (!buffered.is_empty() && writes.iter().any(|resource| buffered.contains_key(resource)))
+}
+
 /// The buffers to copy behind a submission of `runs`: of each texture the
 /// runs' lists moved into a write state, and each asked for since the last
 /// submission with a host copy already made.
@@ -467,32 +480,6 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
         work.extend(first);
     }
     work
-}
-
-/// Whether a submission of `runs` will copy a texture the title's CPU reads
-/// into its read-back buffer ([`written`]), without taking the copies
-/// [`written`] hands out. A call that will is not split by
-/// `crate::host::sendprep`: the title's read must find the copy landed, and
-/// a split sends the groups ahead of the fence that lands them (#912).
-pub(crate) fn will_copy(runs: &[&HostList]) -> bool {
-    let kepts = kept();
-    copies_written(
-        runs.iter().flat_map(|run| run.wrote()).map(|(resource, _)| resource),
-        |resource| kepts.by_resource.contains_key(&resource),
-        // A copy owed since before this submission goes behind it too.
-        !kepts.first.is_empty(),
-    )
-}
-
-/// Whether a submission that writes `written` will copy a texture the title
-/// reads back: one with a buffer (`buffered`), or one whose copy is owed from
-/// before it (`owed`). Pure, so the decision is tested without a device.
-fn copies_written(
-    written: impl IntoIterator<Item = usize>,
-    buffered: impl Fn(usize) -> bool,
-    owed: bool,
-) -> bool {
-    owed || written.into_iter().any(buffered)
 }
 
 /// Records the copies of `work` ([`written`]) into `list`: each host
@@ -797,16 +784,17 @@ pub(super) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::copies_written;
+    use super::*;
 
     #[test]
-    fn a_read_back_copy_keeps_the_call_whole() {
-        // A copy owed from before this submission goes behind it too.
-        assert!(copies_written([], |_| false, true));
-        // A written texture with a read-back buffer is copied.
-        assert!(copies_written([2, 7], |resource| resource == 7, false));
-        // Written textures nobody reads back, or no write at all: split as usual.
-        assert!(!copies_written([2, 7], |resource| resource == 9, false));
-        assert!(!copies_written([], |_| true, false));
+    fn readback_includes_owed_copies_and_only_buffered_writes() {
+        let buffered = HashMap::from([(7, ())]);
+        // A first copy or a retry is due even with no writes in this call.
+        assert!(copies_written(&[], &buffered, true));
+        assert!(copies_written(&[2, 3], &buffered, true));
+        assert!(copies_written(&[2, 7], &buffered, false));
+        assert!(!copies_written(&[2, 3], &buffered, false));
+        assert!(!copies_written(&[], &buffered, false));
+        assert!(!copies_written(&[7], &HashMap::<usize, ()>::new(), false));
     }
 }

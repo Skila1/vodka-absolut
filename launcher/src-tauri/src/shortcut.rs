@@ -5,10 +5,10 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 
 use crate::{
-    config::{self, Config},
+    config::Config,
     process,
 };
 
@@ -20,10 +20,7 @@ pub const PLAY_ARG: &str = "--play";
 
 /// Where the shortcut belongs for this configuration: beside `vodka.exe`.
 pub fn path(config: &Config) -> Result<PathBuf> {
-    ensure!(
-        !config::is_launcher_exe(&config.paths.larp_exe),
-        "VODKA Executable is set to vodka-launcher.exe (the launcher itself). Select vodka.exe in Settings -> Game & Paths."
-    );
+    // `runtime_dir` validates the runner, rejecting the launcher itself (#1456).
     Ok(process::runtime_dir(&config.paths.larp_exe)?.join(NAME))
 }
 

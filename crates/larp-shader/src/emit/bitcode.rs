@@ -498,19 +498,8 @@ impl Module {
     /// Whether `v` may hold a non-finite float (`±Inf` or `NaN`) from a direct
     /// non-finite-producing op (`fdiv`/`v_rcp_f32`, `log2`, `rsqrt`, `exp2`, or
     /// a non-finite constant), traced up to `depth` hops through selects, phis,
-    /// bitcasts, negations, `fabs`, and f32 sign-bit `and`/`xor` bit-hacks.
+    /// bitcasts, negations, and `fabs`.
     pub(crate) fn may_be_non_finite(&self, v: V, depth: u32) -> bool {
-        // Cap total node visits so deep phi/select DAGs stay O(1) even at depth 5.
-        let mut budget = 32u32;
-        self.may_be_non_finite_bounded(v, depth, &mut budget)
-    }
-
-    fn may_be_non_finite_bounded(&self, v: V, depth: u32, budget: &mut u32) -> bool {
-        if *budget == 0 {
-            // Fail-safe: keep the legacy mul guard when the node budget is exhausted.
-            return true;
-        }
-        *budget -= 1;
         match v {
             V::Const(_) => self.f32_value(v).is_some_and(|x| !x.is_finite()),
             V::Inst(idx) => {
@@ -526,9 +515,9 @@ impl Module {
                                 // 21 = Exp, 23 = Log, 25 = Rsqrt
                                 Some(21 | 23 | 25) => true,
                                 // 6 = FAbs
-                                Some(6) if depth > 0 => args
-                                    .get(1)
-                                    .is_some_and(|&a| self.may_be_non_finite_bounded(a, depth - 1, budget)),
+                                Some(6) if depth > 0 => {
+                                    args.get(1).is_some_and(|&a| self.may_be_non_finite(a, depth - 1))
+                                }
                                 _ => false,
                             }
                         } else {
@@ -540,43 +529,17 @@ impl Module {
                             && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
                             && self.f32_value(*a) == Some(0.0) =>
                     {
-                        self.may_be_non_finite_bounded(*b, depth - 1, budget)
-                    }
-                    // Sign-bit clearing (`v_and_b32 0x7fffffff, x` in `safe_rcp_inf` / abs)
-                    // and sign-bit flipping (`v_xor_b32 0x80000000, x`) preserve non-finiteness.
-                    // Note: `i32` constants are stored sign-extended in `Const::Int(i64)`, so
-                    // compare as `u32` (not raw `i64`).
-                    Op::Bin(Bin::And, a, b)
-                        if depth > 0 && matches!(self.types[inst.ty.0 as usize], TypeDef::Int(32)) =>
-                    {
-                        if self.int_value(*a).is_some_and(|x| x as u32 == 0x7fff_ffff) {
-                            self.may_be_non_finite_bounded(*b, depth - 1, budget)
-                        } else if self.int_value(*b).is_some_and(|x| x as u32 == 0x7fff_ffff) {
-                            self.may_be_non_finite_bounded(*a, depth - 1, budget)
-                        } else {
-                            false
-                        }
-                    }
-                    Op::Bin(Bin::Xor, a, b)
-                        if depth > 0 && matches!(self.types[inst.ty.0 as usize], TypeDef::Int(32)) =>
-                    {
-                        if self.int_value(*a).is_some_and(|x| x as u32 == 0x8000_0000) {
-                            self.may_be_non_finite_bounded(*b, depth - 1, budget)
-                        } else if self.int_value(*b).is_some_and(|x| x as u32 == 0x8000_0000) {
-                            self.may_be_non_finite_bounded(*a, depth - 1, budget)
-                        } else {
-                            false
-                        }
+                        self.may_be_non_finite(*b, depth - 1)
                     }
                     Op::Select(_, t, f) if depth > 0 => {
-                        self.may_be_non_finite_bounded(*t, depth - 1, budget)
-                            || self.may_be_non_finite_bounded(*f, depth - 1, budget)
+                        self.may_be_non_finite(*t, depth - 1)
+                            || self.may_be_non_finite(*f, depth - 1)
                     }
-                    Op::Phi(arms) if depth > 0 => arms
-                        .iter()
-                        .any(|&(a, _)| self.may_be_non_finite_bounded(a, depth - 1, budget)),
+                    Op::Phi(arms) if depth > 0 => {
+                        arms.iter().any(|&(a, _)| self.may_be_non_finite(a, depth - 1))
+                    }
                     Op::Cast(Cast::Bitcast, x) if depth > 0 => {
-                        self.may_be_non_finite_bounded(*x, depth - 1, budget)
+                        self.may_be_non_finite(*x, depth - 1)
                     }
                     _ => false,
                 }
@@ -585,23 +548,35 @@ impl Module {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn legacy_mul_zero_guards(&self) -> usize {
-        self.insts
-            .iter()
-            .filter(|inst| {
-                matches!(
-                    inst.op,
-                    Op::Select(_, t, V::Inst(mul_idx))
-                        if self.f32_value(t) == Some(0.0)
-                            && matches!(self.insts[mul_idx as usize].op, Op::Bin(Bin::Mul, _, _))
-                )
-            })
-            .count()
+    /// Protect both the strict dataflow cone and local operations that can
+    /// produce or consume non-finite values from `fast` and `FMad` contraction.
+    pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
+        // Cone split adapted from Arkenoz's vodka PR #1141 (1dad346e).
+        // The walk uses the strict bit as its visited marker. Setting it for
+        // local guards first would stop the walk before their operands.
+        let mut strict = self.strict_fp_cone();
+        // Even outside the cone, keep expected infinities such as 1.0 / 0.0
+        // in ShallowWaterSim and log2(0.0) * 0.25 in PS_FoamIntensity.
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                let inst = &self.insts[i as usize];
+                if strict[i as usize] || !matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                {
+                    continue;
+                }
+                strict[i as usize] = match &inst.op {
+                    Op::Bin(Bin::SDiv, _, _) => true,
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) => {
+                        self.may_be_non_finite(*a, 2) || self.may_be_non_finite(*b, 2)
+                    }
+                    _ => false,
+                };
+            }
+        }
+        strict
     }
 
-    /// Instructions whose f32 binary ops must stay strictly IEEE-exact (no
-    /// LLVM `fast` flags and no `FMad` contraction):
+    /// Instructions contributing to outputs and checks that require strict math:
     /// - The full backward dataflow cone of every `storeOutput` /
     ///   `storeVertexOutput` targeting `self.strict_outputs` (`SV_Position`,
     ///   `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`), including through
@@ -609,12 +584,7 @@ impl Module {
     /// - The full backward dataflow cone of `dx.op.isSpecialFloat.*` and
     ///   `fcmp ord` / `uno` so `nnan`/`ninf` never eliminates NaN/Inf checks
     ///   in iterative simulations (`ShallowWaterSim`, `PS_InteractionFoam`).
-    /// - Float `fdiv` (`v_rcp_f32`) and float binary ops directly consuming a
-    ///   potentially non-finite operand (`fdiv`, `log2`, `rsqrt`, `exp2`) so
-    ///   expected `±Inf` values (e.g. `log2(0.0) * 0.25 -> exp2(-Inf) = 0.0`
-    ///   in `PS_FoamIntensity`, or `1.0 / 0.0` in `ShallowWaterSim`) are never
-    ///   poisoned by LLVM `ninf`/`nnan`.
-    pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
+    fn strict_fp_cone(&self) -> Vec<bool> {
         let mut strict = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
         let mark = |v: V, strict: &mut [bool], work: &mut Vec<u32>| {
@@ -628,21 +598,8 @@ impl Module {
         let mut has_stores = false;
         for blk in &self.blocks {
             for &i in &blk.body {
-                let inst = &self.insts[i as usize];
-                match &inst.op {
+                match &self.insts[i as usize].op {
                     Op::Store(..) => has_stores = true,
-                    Op::Bin(Bin::SDiv, _, _)
-                        if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) =>
-                    {
-                        strict[i as usize] = true;
-                    }
-                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b)
-                        if matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
-                            && (self.may_be_non_finite(*a, 2)
-                                || self.may_be_non_finite(*b, 2)) =>
-                    {
-                        strict[i as usize] = true;
-                    }
                     Op::Cmp(p, a, b) if matches!(*p, pred::ORD | pred::UNO) => {
                         mark(*a, &mut strict, &mut work);
                         mark(*b, &mut strict, &mut work);
@@ -1736,6 +1693,69 @@ impl Writer {
 mod tests {
     use super::*;
 
+    fn is_strict(strict: &[bool], value: V) -> bool {
+        let V::Inst(i) = value else { unreachable!() };
+        strict[i as usize]
+    }
+
+    #[test]
+    fn strict_fp_traces_denominator_through_division() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let float = m.float();
+        let ptr = m.global("in", float, 3);
+        let [a, x, y] = std::array::from_fn(|_| m.load(b, ptr));
+        let one = m.f32(1.0f32.to_bits());
+        let product = m.bin(b, Bin::Mul, a, x);
+        let denominator = m.bin(b, Bin::Add, product, y);
+        let reciprocal = m.bin(b, Bin::SDiv, one, denominator);
+        m.cmp(b, pred::UNO, reciprocal, one);
+
+        let strict = m.strict_fp_insts();
+        assert!(is_strict(&strict, reciprocal));
+        assert!(is_strict(&strict, denominator));
+        assert!(is_strict(&strict, product));
+    }
+
+    #[test]
+    fn strict_fp_traces_both_inputs_of_guarded_output_consumers() {
+        for op in [Bin::Add, Bin::Sub, Bin::Mul] {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let b = s.entry;
+            let ptr = s.m.global("in", s.t.f32, 3);
+            let [x, y] = std::array::from_fn(|_| s.m.load(b, ptr));
+            let one = s.m.f32(1.0f32.to_bits());
+            let denominator = s.m.bin(b, Bin::Add, x, one);
+            let reciprocal = s.m.bin(b, Bin::SDiv, one, denominator);
+            let scale = s.m.bin(b, Bin::Mul, x, y);
+            let output = s.m.bin(b, op, reciprocal, scale);
+            let zero = s.m.i32(0);
+            let col = s.m.i8(0);
+            s.op(
+                b,
+                "storeOutput.f32",
+                Attr::NoUnwind,
+                s.t.void,
+                5,
+                &[zero, zero, col, output],
+            );
+            s.m.set_strict_outputs(vec![0]);
+
+            let strict = s.m.strict_fp_insts();
+            assert!(is_strict(&strict, output));
+            assert!(is_strict(&strict, denominator));
+            assert!(is_strict(&strict, scale));
+
+            // Ordinary shading keeps the local guards without making their inputs strict.
+            s.m.set_strict_outputs(vec![]);
+            let local = s.m.strict_fp_insts();
+            assert!(is_strict(&local, reciprocal));
+            assert!(is_strict(&local, output));
+            assert!(!is_strict(&local, denominator));
+            assert!(!is_strict(&local, scale));
+        }
+    }
+
     #[test]
     fn writer_record_bytes_and_finish_match_reference() {
         let payloads: &[(&[u64], &[u8])] = &[
@@ -1818,24 +1838,5 @@ mod tests {
         m.single_latches();
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
-    }
-
-    #[test]
-    fn may_be_non_finite_fails_safe_on_node_budget_exhaustion() {
-        let mut m = Module::default();
-        let bb = m.new_block();
-        let cond = m.bool(true);
-        let finite = m.f32(1.0f32.to_bits());
-
-        // Depth-4 select DAG visits 31 nodes (<= 32 budget) and proves finiteness.
-        let mut v4 = finite;
-        for _ in 0..4 {
-            v4 = m.select(bb, cond, v4, v4);
-        }
-        assert!(!m.may_be_non_finite(v4, 4));
-
-        // Depth-5 select DAG visits > 32 nodes, exhausting the budget and failing safe to true.
-        let v5 = m.select(bb, cond, v4, v4);
-        assert!(m.may_be_non_finite(v5, 5));
     }
 }
